@@ -3,518 +3,1039 @@ import { SELECTORS } from './selectors.js';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
+import { RequestLimiter } from './requestLimiter.js';
+import { planMessages } from './promptChunker.js';
+import { UsageLimitError, SessionExpiredError, isLimitText, isSessionExpiredText } from './usageLimit.js';
+
+export { UsageLimitError, SessionExpiredError };
 
 const AIMODE_URL = process.env.AIMODE_URL || 'https://www.google.com/aimode';
 
+// Relative to the working directory, so it stays inside the project on any OS.
+// Docker sets USER_DATA_DIR explicitly, and its WORKDIR is /app, so it is unaffected.
+const DEFAULT_USER_DATA_DIR = path.resolve('data', 'sessions', 'google-profile');
+
+// Google may shorten a long prompt in the turn header; only prefixes at least
+// this long are accepted as a match for the sent message.
+const MIN_TRUNCATED_PREFIX_LENGTH = 20;
+// Headless browsers cannot be solved by hand, so refuse new requests for a while
+// instead of hammering Google while a CAPTCHA is outstanding.
+const CAPTCHA_COOLDOWN_MS = 60000;
+const CAPTCHA_PATH_PREFIX = '/sorry/';
+const CAPTCHA_MESSAGE =
+	'Google is asking for a CAPTCHA. Run with HEADLESS=false, solve it in the browser window, then retry.';
+
+const COMPLETION_TIMEOUT_MS = 90000;
+const COMPLETION_POLL_INTERVAL_MS = 300;
+// Text must stop changing this long once Google announces the answer is ready.
+// Google can announce "ready" before trailing content (code blocks, lists) has
+// rendered, so this is deliberately generous. Override with READY_STABLE_MS.
+const READY_SIGNAL_STABLE_MS = readMsEnv('READY_STABLE_MS', 2500);
+// Without a trusted ready announcement, the text must stay unchanged this long.
+// Long prompts can be sent as several wrapped messages in one chat. Off unless
+// CHUNK_THRESHOLD_CHARS is set (prompts longer than that are split).
+const CHUNK_THRESHOLD_CHARS = readMsEnv('CHUNK_THRESHOLD_CHARS', 0);
+const CHUNK_SIZE_WORDS = Math.max(50, readMsEnv('CHUNK_SIZE_WORDS', 600));
+// Minimum time between the start of one chunk and the start of the next.
+const CHUNK_INTERVAL_MS = readMsEnv('CHUNK_INTERVAL_MS', 3500);
+const CHUNK_END_KEYWORD = process.env.CHUNK_END_KEYWORD || '<<END_OF_MESSAGE>>';
+
+// Google answers an over-long message with a notice that is not in the reply
+// element, so without this the wait would run until the 90 s timeout. The text
+// is locale dependent: set TOO_LONG_PATTERN (a regex source) if yours differs.
+const TOO_LONG_PATTERN = process.env.TOO_LONG_PATTERN || 'message is too long|try shortening it';
+// Optional extra cap on the characters in one chunk; 0 (default) = only CHUNK_SIZE_WORDS applies.
+const CHUNK_MAX_CHARS = readMsEnv('CHUNK_MAX_CHARS', 0);
+
+const FALLBACK_STABLE_MS = readMsEnv('FALLBACK_STABLE_MS', 8000);
+// How many times a request is retried in a fresh tab after Google says the session timed out.
+const SESSION_EXPIRED_RETRIES = readMsEnv('SESSION_EXPIRED_RETRIES', 1);
+// Set DEBUG_ANSWER=true to log how much of each answer is dropped by cleanup.
+const DEBUG_ANSWER = String(process.env.DEBUG_ANSWER ?? '').toLowerCase() === 'true';
+
+function readMsEnv(name, fallback) {
+	const parsed = Number.parseInt(process.env[name] ?? '', 10);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+// Announced through an off-screen aria-live region; locale-dependent, so it is
+// only an accelerator and never the sole completion signal.
+const READY_ANNOUNCEMENT_TEXT = 'ai mode response is ready';
+
+export class CaptchaRequiredError extends Error {
+	constructor() {
+		super(CAPTCHA_MESSAGE);
+		this.name = 'CaptchaRequiredError';
+	}
+}
+
+export class MessageTooLongError extends Error {
+	constructor() {
+		super('Google AI Mode rejected the message as too long.');
+		this.name = 'MessageTooLongError';
+	}
+}
+
+export class CompletionTimeoutError extends Error {
+	constructor(timeoutMs) {
+		super(`AI Mode response did not complete within ${timeoutMs}ms`);
+		this.name = 'CompletionTimeoutError';
+	}
+}
+
 function nowIso() {
-  return new Date().toISOString();
+	return new Date().toISOString();
 }
 
 function shortText(text, maxLength = 160) {
-  if (!text) return '';
+	if (!text) return '';
 
-  const normalized = String(text).replace(/\s+/g, ' ').trim();
+	const normalized = String(text).replace(/\s+/g, ' ').trim();
 
-  if (normalized.length <= maxLength) {
-    return normalized;
-  }
+	if (normalized.length <= maxLength) {
+		return normalized;
+	}
 
-  return `${normalized.slice(0, maxLength)}...`;
+	return `${normalized.slice(0, maxLength)}...`;
+}
+
+/**
+ * Runs inside the browser page. Must stay self-contained: no references to
+ * module-level variables, because Playwright serializes it.
+ */
+function captureCompletionSnapshot({
+	selectors,
+	expectedUserText,
+	readyAnnouncementText,
+	minBlockIndex,
+	minPrefixLength,
+	rejectionPattern
+}) {
+	const normalize = (value) =>
+		String(value ?? '')
+			.replace(/\s+/g, ' ')
+			.trim();
+
+	const expected = normalize(expectedUserText);
+
+	// Exact match, or a long-enough prefix of the prompt (optionally ending in an
+	// ellipsis) in case Google shortens a long prompt in the turn header.
+	const matchesExpected = (shownText) => {
+		if (shownText === expected) {
+			return true;
+		}
+
+		const prefix = shownText.replace(/(\.{3}|\u2026)$/, '').trim();
+
+		return prefix.length >= minPrefixLength && expected.startsWith(prefix);
+	};
+
+	const readyAnnounced = [...document.querySelectorAll(selectors.liveRegion)]
+		.some((node) => normalize(node.textContent).toLowerCase().includes(readyAnnouncementText));
+
+	const blocks = [...document.querySelectorAll(selectors.conversationBlocks)];
+
+	// Google's "message is too long" notice sits at the very end of the turn (or
+	// the page). Only the tail is checked, and only when it ends with the phrase,
+	// so a prompt that merely mentions it is not mistaken for a rejection.
+	let rejectionRegex = null;
+
+	try {
+		rejectionRegex = new RegExp(`(?:${rejectionPattern})[\\s.!?]*$`, 'i');
+	} catch {
+		rejectionRegex = null;
+	}
+
+	const looksRejected = (text) => rejectionRegex !== null && rejectionRegex.test(text);
+	const tailOf = (value) => normalize(value).slice(-400);
+	const isRejected = (block) =>
+		looksRejected(tailOf(block?.innerText)) || looksRejected(tailOf(document.body?.innerText));
+
+	const describeBlock = (index, matchedBy) => {
+		const replyNode = blocks[index].querySelector(selectors.botReply);
+		const botText = normalize(replyNode?.innerText);
+
+		return {
+			matched: true,
+			matchedBy,
+			blockIndex: index,
+			blockCount: blocks.length,
+			botText,
+			readyAnnounced,
+			rejected: botText
+				? botText.length < 150 && looksRejected(botText)
+				: isRejected(blocks[index])
+		};
+	};
+
+	// Search from the bottom: earlier turns stay in the DOM with their own replies.
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const userNode = blocks[i].querySelector(selectors.userText);
+
+		if (matchesExpected(normalize(userNode?.innerText))) {
+			return describeBlock(i, 'text');
+		}
+	}
+
+	// No header matched, but a block appeared after the send: that is our turn.
+	if (blocks.length > minBlockIndex) {
+		return describeBlock(blocks.length - 1, 'position');
+	}
+
+	return {
+		matched: false,
+		matchedBy: null,
+		blockIndex: -1,
+		blockCount: blocks.length,
+		botText: '',
+		readyAnnounced,
+		rejected: isRejected(null)
+	};
 }
 
 export class AiModeClient {
-  constructor(options = {}) {
-    this.context = null;
-    this.chats = new Map();
-
-    this.headless = options.headless ?? true;
-    this.userDataDir = options.userDataDir ?? '/app/data/sessions/google-profile';
-
-    this.locale = options.locale ?? 'it-IT';
-    this.timezoneId = options.timezoneId ?? 'Europe/Rome';
-    this.userAgent = options.userAgent;
-  }
-
-  async init() {
-    try {
-      await fs.mkdir(this.userDataDir, { recursive: true });
-
-      const contextOptions = {
-        headless: this.headless,
-        viewport: {
-          width: 1440,
-          height: 1000
-        },
-        locale: this.locale,
-        timezoneId: this.timezoneId,
-        args: [
-          '--disable-dev-shm-usage'
-        ]
-      };
-
-      if (this.userAgent) {
-        contextOptions.userAgent = this.userAgent;
-      }
-
-      this.context = await chromium.launchPersistentContext(
-        this.userDataDir,
-        contextOptions
-      );
-
-      this.context.setDefaultTimeout(10000);
-    } catch (error) {
-      console.error(`[${nowIso()}] [ERROR] [INIT] Failed to initialize browser context`);
-      console.error(`[${nowIso()}] [ERROR] [INIT] ${error.stack || error.message}`);
-      throw error;
-    }
-  }
-
-  async close() {
-    if (this.context) {
-      try {
-        await this.context.close();
-      } catch (error) {
-        console.error(`[${nowIso()}] [ERROR] [CLOSE] Failed to close context`);
-        console.error(`[${nowIso()}] [ERROR] [CLOSE] ${error.stack || error.message}`);
-      }
-    }
-  }
-
-  async closeChat(chatId) {
-    const chat = this.getChat(chatId);
-
-    try {
-      await chat.page.close();
-      this.chats.delete(chatId);
-
-      return {
-        closed: true,
-        chatId,
-        activeChats: this.chats.size
-      };
-    } catch (error) {
-      console.error(`[${nowIso()}] [ERROR] [CLOSE_CHAT] ${error.stack || error.message}`);
-      throw error;
-    }
-  }
-
-  getChat(chatId) {
-    const chat = this.chats.get(chatId);
-
-    if (!chat) {
-      console.error(`[${nowIso()}] [ERROR] [GET_CHAT] Chat not found: ${chatId}`);
-      console.error(`[${nowIso()}] [ERROR] [GET_CHAT] Current chat count=${this.chats.size}`);
-      throw new Error(`Chat non trovata: ${chatId}`);
-    }
-
-    return chat;
-  }
-
-  async newChat() {
-    let page;
-
-    try {
-      page = await this.context.newPage();
-
-      page.on('pageerror', (error) => {
-        console.error(`[${nowIso()}] [PAGE_ERROR] ${error.stack || error.message}`);
-      });
-
-      page.on('requestfailed', (request) => {
-        console.error(
-          `[${nowIso()}] [REQUEST_FAILED] ${request.method()} ${request.url()} :: ${request.failure()?.errorText}`
-        );
-      });
-
-      await page.goto(AIMODE_URL, {
-        waitUntil: 'domcontentloaded',
-        timeout: 10000
-      });
-
-      await this.acceptCookiesIfPresent(page);
-
-      const textarea = page
-        .locator(SELECTORS.promptTextarea)
-        .filter({ visible: true })
-        .last();
-
-      await textarea.waitFor({
-        state: 'visible',
-        timeout: 10000
-      });
-
-      const chatId = crypto.randomUUID();
-      const createdAt = nowIso();
-
-      this.chats.set(chatId, {
-        id: chatId,
-        page,
-        createdAt
-      });
-
-      return {
-        chatId,
-        url: page.url(),
-        createdAt,
-        browserLocale: this.locale,
-        browserTimezone: this.timezoneId
-      };
-    } catch (error) {
-      console.error(`[${nowIso()}] [ERROR] [NEW_CHAT] Failed`);
-      console.error(`[${nowIso()}] [ERROR] [NEW_CHAT] ${error.stack || error.message}`);
-
-      throw error;
-    }
-  }
-
-  async acceptCookiesIfPresent(page) {
-    const button = page.locator(SELECTORS.acceptCookiesButton).first();
-
-    try {
-      await button.waitFor({
-        state: 'visible',
-        timeout: 5000
-      });
-
-      await button.click();
-    } catch (_) {
-    }
-  }
-
-  async sendMessage(chatId, message) {
-    const chat = this.getChat(chatId);
-    const { page } = chat;
-
-    try {
-      const textarea = page
-        .locator(SELECTORS.promptTextarea)
-        .filter({ visible: true })
-        .last();
-
-      await textarea.waitFor({
-        state: 'visible',
-        timeout: 10000
-      });
-
-      await textarea.click();
-
-      await textarea.fill(message);
-
-      await page.evaluate((text) => {
-        const textarea = [...document.querySelectorAll('textarea.ITIRGe')]
-          .find((el) => {
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-
-            return (
-              rect.width > 0 &&
-              rect.height > 0 &&
-              style.visibility !== 'hidden' &&
-              style.display !== 'none'
-            );
-          });
-
-        if (!textarea) {
-          throw new Error('Textarea visibile textarea.ITIRGe non trovata');
-        }
-
-        textarea.focus();
-
-        const valueDescriptor = Object.getOwnPropertyDescriptor(
-          window.HTMLTextAreaElement.prototype,
-          'value'
-        );
-
-        const nativeSetter = valueDescriptor?.set;
-
-        if (nativeSetter) {
-          nativeSetter.call(textarea, text);
-        } else {
-          textarea.value = text;
-        }
-
-        textarea.dispatchEvent(new Event('input', {
-          bubbles: true,
-          cancelable: true
-        }));
-
-        const lastChar = text.slice(-1) || ' ';
-        const keyCode = lastChar.toUpperCase().charCodeAt(0);
-
-        textarea.dispatchEvent(new KeyboardEvent('keydown', {
-          key: lastChar,
-          code: `Key${lastChar.toUpperCase()}`,
-          keyCode,
-          which: keyCode,
-          bubbles: true,
-          cancelable: true
-        }));
-
-        textarea.dispatchEvent(new KeyboardEvent('keyup', {
-          key: lastChar,
-          bubbles: true
-        }));
-      }, message);
-
-      const textareaState = await page.evaluate((selector) => {
-        const textareas = [...document.querySelectorAll(selector)];
-
-        const visibleTextarea = textareas.find((el) => {
-          const rect = el.getBoundingClientRect();
-          const style = window.getComputedStyle(el);
-
-          return (
-            rect.width > 0 &&
-            rect.height > 0 &&
-            style.visibility !== 'hidden' &&
-            style.display !== 'none'
-          );
-        });
-
-        return {
-          totalCount: textareas.length,
-          visibleExists: Boolean(visibleTextarea),
-          valueLength: visibleTextarea?.value?.length ?? null,
-          valuePreview: visibleTextarea?.value ? visibleTextarea.value.slice(0, 120) : null
-        };
-      }, SELECTORS.promptTextarea);
-
-      const sendButton = page
-        .locator(SELECTORS.sendButton)
-        .filter({ visible: true })
-        .last();
-
-      await sendButton.waitFor({
-        state: 'visible',
-        timeout: 10000
-      });
-
-      const sendButtonState = await page.evaluate((selector) => {
-        const buttons = [...document.querySelectorAll(selector)];
-
-        const visibleButton = buttons.find((el) => {
-          const rect = el.getBoundingClientRect();
-          const style = window.getComputedStyle(el);
-
-          return (
-            rect.width > 0 &&
-            rect.height > 0 &&
-            style.visibility !== 'hidden' &&
-            style.display !== 'none'
-          );
-        });
-
-        return {
-          totalCount: buttons.length,
-          visibleExists: Boolean(visibleButton),
-          disabled: visibleButton?.disabled ?? null,
-          ariaDisabled: visibleButton?.getAttribute?.('aria-disabled') ?? null,
-          innerText: visibleButton?.innerText ?? null,
-          className: visibleButton?.className ?? null
-        };
-      }, SELECTORS.sendButton);
-
-      await sendButton.click();
-
-      const completion = await this.waitForCompletionMarker(page, message);
-
-      const conversation = await this.readConversation(chatId);
-      const lastMessage = conversation.at(-1) ?? null;
-
-      return {
-        completion,
-        lastMessage
-      };
-    } catch (error) {
-      console.error(`[${nowIso()}] [ERROR] [SEND_MESSAGE] Failed`);
-      console.error(`[${nowIso()}] [ERROR] [SEND_MESSAGE] ${error.stack || error.message}`);
-
-      throw error;
-    }
-  }
-
-  async waitForCompletionMarker(page, expectedUserText, timeoutMs = 20000) {
-    const start = Date.now();
-
-    try {
-      const handle = await page.waitForFunction(
-        ({ selectors, expectedUserText }) => {
-          const normalize = (value) =>
-            String(value ?? '')
-              .replace(/\s+/g, ' ')
-              .trim();
-
-          const expected = normalize(expectedUserText);
-
-          const blocks = [
-            ...document.querySelectorAll(selectors.conversationBlocks)
-          ];
-
-          if (blocks.length === 0) {
-            return null;
-          }
-
-          /**
-           * Cerca dal fondo il blocco che corrisponde all'ultimo messaggio utente.
-           * Non usiamo marker globali, perché quelli dei messaggi precedenti restano nel DOM.
-           */
-          for (let i = blocks.length - 1; i >= 0; i--) {
-            const block = blocks[i];
-
-            const userNode = block.querySelector(selectors.userText);
-            const userText = normalize(userNode?.innerText ?? '');
-
-            if (userText !== expected) {
-              continue;
-            }
-
-            const replyNode = block.querySelector(selectors.botReply);
-            const markerNode = block.querySelector(selectors.completionMarker);
-
-            const botText = normalize(replyNode?.innerText ?? '');
-
-            if (!replyNode || !botText) {
-              return null;
-            }
-
-            if (!markerNode) {
-              return null;
-            }
-
-            return {
-              complete: true,
-              completionSignal: selectors.completionMarker,
-              blockIndex: i,
-              blockCount: blocks.length,
-              matchedUserText: userText,
-              botTextLength: botText.length
-            };
-          }
-
-          return null;
-        },
-        {
-          selectors: SELECTORS,
-          expectedUserText
-        },
-        {
-          timeout: timeoutMs
-        }
-      );
-
-      const value = await handle.jsonValue();
-
-      const result = {
-        ...value,
-        waitedMs: Date.now() - start
-      };
-
-      return result;
-    } catch (error) {
-      console.error(`[${nowIso()}] [ERROR] [WAIT_COMPLETION] Failed or timed out`);
-      console.error(`[${nowIso()}] [ERROR] [WAIT_COMPLETION] waitedMs=${Date.now() - start}`);
-      console.error(`[${nowIso()}] [ERROR] [WAIT_COMPLETION] ${error.stack || error.message}`);
-
-      throw error;
-    }
-  }
-
-  async readConversation(chatId) {
-
-    const chat = this.getChat(chatId);
-    const { page } = chat;
-
-    try {
-
-      const conversation = await page.evaluate((selectors) => {
-        const chatBox = document.querySelector(selectors.chatBox);
-
-        if (!chatBox) {
-          return {
-            foundChatBox: false,
-            blocksCount: 0,
-            conversation: []
-          };
-        }
-
-        const blocks = [
-          ...chatBox.querySelectorAll(selectors.conversationBlocks)
-        ];
-
-        const conversation = blocks.map((block, index) => {
-          const userNode = block.querySelector(selectors.userText);
-          const replyNode = block.querySelector(selectors.botReply);
-
-          const userText = userNode?.innerText?.trim() ?? '';
-
-          let botText = '';
-
-          if (replyNode) {
-            const clonedReply = replyNode.cloneNode(true);
-
-            for (const removableSelector of selectors.removableBlocks) {
-              clonedReply
-                .querySelectorAll(removableSelector)
-                .forEach(node => node.remove());
-            }
-
-            botText = clonedReply.innerText?.trim() ?? '';
-          }
-
-          const ignoredLinkHrefs = selectors.ignoredLinkHrefs ?? [];
-
-          const links = replyNode
-            ? [
-              ...new Map(
-                [...replyNode.querySelectorAll('a[href]')]
-                  .map((a) => ({
-                    text: a.innerText?.trim() ?? '',
-                    href: a.href
-                  }))
-                  .filter((link) => {
-                    return !ignoredLinkHrefs.some((ignoredHref) => {
-                      return link.href === ignoredHref || link.href.startsWith(ignoredHref);
-                    });
-                  })
-                  .map((link) => [link.href, link])
-              ).values()
-            ].sort((a, b) => {
-              const hrefCompare = a.href.localeCompare(b.href);
-
-              if (hrefCompare !== 0) {
-                return hrefCompare;
-              }
-
-              return a.text.localeCompare(b.text);
-            })
-            : [];
-
-          return {
-            index,
-            userText,
-            botText,
-            links
-          };
-        });
-
-        return {
-          foundChatBox: true,
-          blocksCount: blocks.length,
-          conversation
-        };
-      }, SELECTORS);
-
-      return conversation.conversation;
-    } catch (error) {
-      console.error(`[${nowIso()}] [ERROR] [READ_CONVERSATION] Failed`);
-      console.error(`[${nowIso()}] [ERROR] [READ_CONVERSATION] ${error.stack || error.message}`);
-
-      throw error;
-    }
-  }
-
-  async readLastMessage(chatId) {
-    const conversation = await this.readConversation(chatId);
-    return conversation.at(-1) ?? null;
-  }
+	constructor(options = {}) {
+		this.context = null;
+		this.chats = new Map();
+
+		this.headless = options.headless ?? true;
+		this.userDataDir = options.userDataDir ?? DEFAULT_USER_DATA_DIR;
+		// true = throwaway in-memory profile (no saved Google login); false = persistent profile.
+		this.incognito = options.incognito ?? false;
+		this.browser = null;
+
+		this.locale = options.locale ?? 'it-IT';
+		this.timezoneId = options.timezoneId ?? 'Europe/Rome';
+		this.userAgent = options.userAgent;
+
+		this.limiter = new RequestLimiter({
+			maxConcurrent: options.maxConcurrentTabs ?? 1,
+			minIntervalMs: options.minRequestIntervalMs ?? 0,
+			maxQueueLength: options.maxQueueLength ?? 20
+		});
+
+		// Set while a CAPTCHA is outstanding: { page, detectedAt }.
+		this.captchaState = null;
+
+		// Set while Google's usage limit is active: the UsageLimitError that started it.
+		this.limitState = null;
+	}
+
+	async init() {
+		try {
+			if (!this.incognito) {
+				await fs.mkdir(this.userDataDir, { recursive: true });
+			}
+
+			const contextOptions = {
+				headless: this.headless,
+				viewport: {
+					width: 1440,
+					height: 1000
+				},
+				locale: this.locale,
+				timezoneId: this.timezoneId,
+				args: [
+					'--disable-dev-shm-usage'
+				]
+			};
+
+			if (this.userAgent) {
+				contextOptions.userAgent = this.userAgent;
+			}
+
+			if (this.incognito) {
+				// A non-persistent context lives only in memory: no cookies or login are
+				// read from or written to disk, and everything is gone when the server stops.
+				const { headless, args, ...newContextOptions } = contextOptions;
+
+				this.browser = await chromium.launch({ headless, args });
+				this.context = await this.browser.newContext(newContextOptions);
+				console.log(`[${nowIso()}] [INIT] Incognito mode: temporary profile, you will not be signed in to Google.`);
+			} else {
+				this.context = await chromium.launchPersistentContext(
+					this.userDataDir,
+					contextOptions
+				);
+			}
+
+			this.context.setDefaultTimeout(10000);
+		} catch (error) {
+			console.error(`[${nowIso()}] [ERROR] [INIT] Failed to initialize browser context`);
+			console.error(`[${nowIso()}] [ERROR] [INIT] ${error.stack || error.message}`);
+			throw error;
+		}
+	}
+
+	async close() {
+		if (this.context) {
+			try {
+				await this.context.close();
+			} catch (error) {
+				console.error(`[${nowIso()}] [ERROR] [CLOSE] Failed to close context`);
+				console.error(`[${nowIso()}] [ERROR] [CLOSE] ${error.stack || error.message}`);
+			}
+		}
+
+		if (this.browser) {
+			await this.browser.close().catch(() => {});
+			this.browser = null;
+		}
+	}
+
+	async closeChat(chatId) {
+		const chat = this.getChat(chatId);
+
+		try {
+			await chat.page.close();
+			this.chats.delete(chatId);
+
+			return {
+				closed: true,
+				chatId,
+				activeChats: this.chats.size
+			};
+		} catch (error) {
+			console.error(`[${nowIso()}] [ERROR] [CLOSE_CHAT] ${error.stack || error.message}`);
+			throw error;
+		}
+	}
+
+	getChat(chatId) {
+		const chat = this.chats.get(chatId);
+
+		if (!chat) {
+			console.error(`[${nowIso()}] [ERROR] [GET_CHAT] Chat not found: ${chatId}`);
+			console.error(`[${nowIso()}] [ERROR] [GET_CHAT] Current chat count=${this.chats.size}`);
+			throw new Error(`Chat non trovata: ${chatId}`);
+		}
+
+		return chat;
+	}
+
+	async newChat() {
+		this.assertNotLimited();
+
+		let page;
+
+		try {
+			page = await this.context.newPage();
+
+			page.on('pageerror', (error) => {
+				console.error(`[${nowIso()}] [PAGE_ERROR] ${error.stack || error.message}`);
+			});
+
+			page.on('requestfailed', (request) => {
+				// Google's CSP reporting and ad-quality pings fail in this browser; harmless.
+				if (/csp\.withgoogle\.com|adtrafficquality\.google/.test(request.url())) {
+					return;
+				}
+
+				console.error(
+					`[${nowIso()}] [REQUEST_FAILED] ${request.method()} ${request.url()} :: ${request.failure()?.errorText}`
+				);
+			});
+
+			await page.goto(AIMODE_URL, {
+				waitUntil: 'domcontentloaded',
+				timeout: 10000
+			});
+
+			await this.acceptCookiesIfPresent(page);
+
+			const textarea = page
+				.locator(SELECTORS.promptTextarea)
+				.filter({ visible: true })
+				.last();
+
+			await textarea.waitFor({
+				state: 'visible',
+				timeout: 10000
+			});
+
+			const chatId = crypto.randomUUID();
+			const createdAt = nowIso();
+
+			this.chats.set(chatId, {
+				id: chatId,
+				page,
+				createdAt
+			});
+
+			return {
+				chatId,
+				url: page.url(),
+				createdAt,
+				browserLocale: this.locale,
+				browserTimezone: this.timezoneId
+			};
+		} catch (error) {
+			if (page && this.isCaptchaPage(page)) {
+				console.error(`[${nowIso()}] [CAPTCHA] Google presented a CAPTCHA while opening a chat`);
+				throw this.raiseCaptcha(page);
+			}
+
+			console.error(`[${nowIso()}] [ERROR] [NEW_CHAT] Failed`);
+			console.error(`[${nowIso()}] [ERROR] [NEW_CHAT] ${error.stack || error.message}`);
+
+			if (page) {
+				await page.close().catch(() => {});
+			}
+
+			throw error;
+		}
+	}
+
+	async acceptCookiesIfPresent(page) {
+		const button = page.locator(SELECTORS.acceptCookiesButton).first();
+
+		try {
+			await button.waitFor({
+				state: 'visible',
+				timeout: 5000
+			});
+
+			await button.click();
+		} catch (_) {
+		}
+	}
+
+	async sendMessage(chatId, message) {
+		this.assertNotLimited();
+
+		const chat = this.getChat(chatId);
+		const { page } = chat;
+
+		try {
+			const textarea = page
+				.locator(SELECTORS.promptTextarea)
+				.filter({ visible: true })
+				.last();
+
+			await textarea.waitFor({
+				state: 'visible',
+				timeout: 10000
+			});
+
+			await textarea.click();
+
+			await textarea.fill(message);
+
+			await page.evaluate((text) => {
+				const textarea = [...document.querySelectorAll('textarea.ITIRGe')]
+					.find((el) => {
+						const rect = el.getBoundingClientRect();
+						const style = window.getComputedStyle(el);
+
+						return (
+							rect.width > 0 &&
+							rect.height > 0 &&
+							style.visibility !== 'hidden' &&
+							style.display !== 'none'
+						);
+					});
+
+				if (!textarea) {
+					throw new Error('Textarea visibile textarea.ITIRGe non trovata');
+				}
+
+				textarea.focus();
+
+				const valueDescriptor = Object.getOwnPropertyDescriptor(
+					window.HTMLTextAreaElement.prototype,
+					'value'
+				);
+
+				const nativeSetter = valueDescriptor?.set;
+
+				if (nativeSetter) {
+					nativeSetter.call(textarea, text);
+				} else {
+					textarea.value = text;
+				}
+
+				textarea.dispatchEvent(new Event('input', {
+					bubbles: true,
+					cancelable: true
+				}));
+
+				const lastChar = text.slice(-1) || ' ';
+				const keyCode = lastChar.toUpperCase().charCodeAt(0);
+
+				textarea.dispatchEvent(new KeyboardEvent('keydown', {
+					key: lastChar,
+					code: `Key${lastChar.toUpperCase()}`,
+					keyCode,
+					which: keyCode,
+					bubbles: true,
+					cancelable: true
+				}));
+
+				textarea.dispatchEvent(new KeyboardEvent('keyup', {
+					key: lastChar,
+					bubbles: true
+				}));
+			}, message);
+
+			const sendButton = page
+				.locator(SELECTORS.sendButton)
+				.filter({ visible: true })
+				.last();
+
+			await sendButton.waitFor({
+				state: 'visible',
+				timeout: 10000
+			});
+
+			// A repeated prompt must not match the previous turn's finished answer.
+			const blocksBeforeSend = await page.locator(SELECTORS.conversationBlocks).count();
+
+			await sendButton.click();
+
+			const completion = await this.waitForCompletionMarker(page, message, blocksBeforeSend);
+
+			const conversation = await this.readConversation(chatId);
+			const lastMessage = conversation.at(-1) ?? null;
+
+			return {
+				completion,
+				lastMessage
+			};
+		} catch (error) {
+			if (error instanceof CaptchaRequiredError) {
+				throw error;
+			}
+
+			if (this.isCaptchaPage(page)) {
+				console.error(`[${nowIso()}] [CAPTCHA] Google presented a CAPTCHA while sending a message`);
+				throw this.raiseCaptcha(page);
+			}
+
+			console.error(`[${nowIso()}] [ERROR] [SEND_MESSAGE] Failed`);
+			console.error(`[${nowIso()}] [ERROR] [SEND_MESSAGE] ${error.stack || error.message}`);
+
+			throw error;
+		}
+	}
+
+	async waitForCompletionMarker(
+		page,
+		expectedUserText,
+		minBlockIndex = 0,
+		timeoutMs = COMPLETION_TIMEOUT_MS
+	) {
+		const start = Date.now();
+
+		let lastBotText = '';
+		let lastChangeAt = start;
+
+		// The "ready" announcement of a previous answer can linger in the page.
+		// It is only trusted after it has been seen absent following the send.
+		let readySignalArmed = false;
+
+		try {
+			while (Date.now() - start < timeoutMs) {
+				if (this.isCaptchaPage(page)) {
+					throw this.raiseCaptcha(page);
+				}
+
+				const snapshot = await page.evaluate(captureCompletionSnapshot, {
+					selectors: SELECTORS,
+					expectedUserText,
+					readyAnnouncementText: READY_ANNOUNCEMENT_TEXT,
+					minBlockIndex,
+					minPrefixLength: MIN_TRUNCATED_PREFIX_LENGTH,
+					rejectionPattern: TOO_LONG_PATTERN
+				});
+
+				if (snapshot.rejected) {
+					throw new MessageTooLongError();
+				}
+
+				// Only the reply element is checked, never the whole page: a prompt that
+				// merely quotes the notice must not trigger a pause.
+				if (snapshot.matched && snapshot.blockIndex >= minBlockIndex) {
+					this.throwIfNotice(snapshot.botText);
+				}
+
+				const now = Date.now();
+
+				if (!snapshot.readyAnnounced) {
+					readySignalArmed = true;
+				}
+
+				const isNewTurn = snapshot.matched && snapshot.blockIndex >= minBlockIndex;
+
+				if (isNewTurn && snapshot.botText) {
+					if (snapshot.botText !== lastBotText) {
+						lastBotText = snapshot.botText;
+						lastChangeAt = now;
+					}
+
+					const stableMs = now - lastChangeAt;
+					const readySignalTrusted = readySignalArmed && snapshot.readyAnnounced;
+
+					const completionSignal = readySignalTrusted && stableMs >= READY_SIGNAL_STABLE_MS
+						? 'aria-live-ready'
+						: stableMs >= FALLBACK_STABLE_MS
+							? 'text-stable'
+							: null;
+
+					if (completionSignal) {
+						return {
+							complete: true,
+							completionSignal,
+							blockIndex: snapshot.blockIndex,
+							blockCount: snapshot.blockCount,
+							matchedUserText: expectedUserText,
+							matchedBy: snapshot.matchedBy,
+							botTextLength: snapshot.botText.length,
+							waitedMs: now - start
+						};
+					}
+				}
+
+				await page.waitForTimeout(COMPLETION_POLL_INTERVAL_MS);
+			}
+
+			throw new CompletionTimeoutError(timeoutMs);
+		} catch (error) {
+			if (
+				error instanceof CaptchaRequiredError ||
+				error instanceof UsageLimitError ||
+				error instanceof SessionExpiredError
+			) {
+				throw error;
+			}
+
+			if (error instanceof MessageTooLongError) {
+				console.error(
+					`[${nowIso()}] [TOO_LONG] Google rejected a message of ${expectedUserText.length} characters ` +
+					`after ${Date.now() - start}ms. Current settings: CHUNK_SIZE_WORDS=${CHUNK_SIZE_WORDS} ` +
+					`CHUNK_MAX_CHARS=${CHUNK_MAX_CHARS || 'off'}. Lower them (or set CHUNK_MAX_CHARS) in .env, or shorten the conversation.`
+				);
+				throw error;
+			}
+
+			console.error(`[${nowIso()}] [ERROR] [WAIT_COMPLETION] Failed or timed out`);
+			await this.logCompletionDiagnostics(page);
+			console.error(`[${nowIso()}] [ERROR] [WAIT_COMPLETION] waitedMs=${Date.now() - start}`);
+			console.error(`[${nowIso()}] [ERROR] [WAIT_COMPLETION] ${error.stack || error.message}`);
+
+			throw error;
+		}
+	}
+
+	async logCompletionDiagnostics(page) {
+		const diagnostics = await page.evaluate((selectors) => {
+			const normalize = (value) =>
+				String(value ?? '').replace(/\s+/g, ' ').trim();
+
+			const blocks = [...document.querySelectorAll(selectors.conversationBlocks)];
+
+			return {
+				url: location.href,
+				title: document.title,
+				selectorCounts: {
+					chatBox: document.querySelectorAll(selectors.chatBox).length,
+					conversationBlocks: blocks.length,
+					userText: document.querySelectorAll(selectors.userText).length,
+					botReply: document.querySelectorAll(selectors.botReply).length
+				},
+				liveRegionTexts: [...document.querySelectorAll(selectors.liveRegion)]
+					.map((node) => normalize(node.textContent))
+					.filter(Boolean),
+				lastBlockText: normalize(blocks.at(-1)?.innerText).slice(0, 1500)
+			};
+		}, SELECTORS).catch((error) => ({ diagnosticError: error.message }));
+
+		console.error(`[${nowIso()}] [DOM_DIAGNOSTICS]`, JSON.stringify(diagnostics, null, 2));
+	}
+
+	async readConversation(chatId) {
+
+		const chat = this.getChat(chatId);
+		const { page } = chat;
+
+		try {
+
+			const conversation = await page.evaluate((selectors) => {
+				const chatBox = document.querySelector(selectors.chatBox);
+
+				// Fall back to the whole document so a stale chatBox selector
+				// cannot silently hide an answer that is on the page.
+				const blocks = [
+					...(chatBox ?? document).querySelectorAll(selectors.conversationBlocks)
+				];
+
+				const conversation = blocks.map((block, index) => {
+					const userNode = block.querySelector(selectors.userText);
+					const replyNode = block.querySelector(selectors.botReply);
+
+					const userText = userNode?.innerText?.trim() ?? '';
+
+					let botText = '';
+					const rawLength = replyNode?.innerText?.trim().length ?? 0;
+
+					if (replyNode) {
+						const clonedReply = replyNode.cloneNode(true);
+
+						for (const removableSelector of selectors.removableBlocks) {
+							clonedReply
+								.querySelectorAll(removableSelector)
+								.forEach(node => node.remove());
+						}
+
+						botText = clonedReply.innerText?.trim() ?? '';
+					}
+
+					const ignoredLinkHrefs = selectors.ignoredLinkHrefs ?? [];
+
+					const links = replyNode
+						? [
+							...new Map(
+								[...replyNode.querySelectorAll('a[href]')]
+									.map((a) => ({
+										text: a.innerText?.trim() ?? '',
+										href: a.href
+									}))
+									.filter((link) => {
+										return !ignoredLinkHrefs.some((ignoredHref) => {
+											return link.href === ignoredHref || link.href.startsWith(ignoredHref);
+										});
+									})
+									.map((link) => [link.href, link])
+							).values()
+						].sort((a, b) => {
+							const hrefCompare = a.href.localeCompare(b.href);
+
+							if (hrefCompare !== 0) {
+								return hrefCompare;
+							}
+
+							return a.text.localeCompare(b.text);
+						})
+						: [];
+
+					// Diagnostics only: text that sits in this turn but outside the reply
+					// node (a code block rendered in a sibling container would show up here).
+					let outsideReply = [];
+
+					if (selectors.__debug) {
+						const found = [];
+
+						const walk = (element) => {
+							for (const child of element.children) {
+								if (child === replyNode) {
+									continue;
+								}
+
+								if (replyNode && child.contains(replyNode)) {
+									walk(child);
+									continue;
+								}
+
+								const text = child.innerText?.trim() ?? '';
+
+								if (text) {
+									found.push({
+										node: `${child.tagName.toLowerCase()}.${String(child.className).trim().replace(/\s+/g, '.')}`,
+										length: text.length,
+										preview: text.slice(0, 80)
+									});
+								}
+							}
+						};
+
+						walk(block);
+						outsideReply = found.slice(0, 15);
+					}
+
+					return {
+						index,
+						userText,
+						botText,
+						links,
+						// Diagnostics only.
+						rawLength,
+						blockLength: block.innerText?.trim().length ?? 0,
+						outsideReply
+					};
+				});
+
+				return {
+					foundChatBox: Boolean(chatBox),
+					blocksCount: blocks.length,
+					conversation
+				};
+			}, { ...SELECTORS, __debug: DEBUG_ANSWER });
+
+			if (DEBUG_ANSWER) {
+				const last = conversation.conversation.at(-1);
+
+				if (last) {
+					console.log(
+						`[${nowIso()}] [DEBUG_ANSWER] rawLength=${last.rawLength} cleanedLength=${last.botText.length} ` +
+						`dropped=${last.rawLength - last.botText.length} blockLength=${last.blockLength} ` +
+						`tail=${JSON.stringify(last.botText.slice(-120))}`
+					);
+					console.log(
+						`[${nowIso()}] [DEBUG_ANSWER] outsideReply=${JSON.stringify(last.outsideReply, null, 2)}`
+					);
+				}
+			}
+
+			return conversation.conversation;
+		} catch (error) {
+			console.error(`[${nowIso()}] [ERROR] [READ_CONVERSATION] Failed`);
+			console.error(`[${nowIso()}] [ERROR] [READ_CONVERSATION] ${error.stack || error.message}`);
+
+			throw error;
+		}
+	}
+
+	/**
+	 * Stateless one-shot request: opens a fresh tab, sends the prompt, returns the
+	 * parsed answer and always closes the tab afterwards (except while a CAPTCHA
+	 * is waiting to be solved by hand).
+	 */
+	async ask(prompt) {
+		// Fail fast: do not queue (or open tabs) while the usage limit is active.
+		this.assertNotLimited();
+
+		return this.limiter.run(async () => {
+			for (let attempt = 0; ; attempt++) {
+				try {
+					return await this.askOnce(prompt);
+				} catch (error) {
+					// "Your session timed out. Refreshing the page should fix that." A new
+					// tab is a fresh page load, so try once more before reporting it.
+					if (error instanceof SessionExpiredError && attempt < SESSION_EXPIRED_RETRIES) {
+						console.error(`[${nowIso()}] [SESSION] Session timed out, retrying in a fresh tab (attempt ${attempt + 1}).`);
+						await new Promise((resolve) => setTimeout(resolve, 2000));
+						continue;
+					}
+
+					throw error;
+				}
+			}
+		});
+	}
+
+	planMessages(prompt) {
+		return planMessages(prompt, {
+			thresholdChars: CHUNK_THRESHOLD_CHARS,
+			wordsPerPart: CHUNK_SIZE_WORDS,
+			maxChars: CHUNK_MAX_CHARS,
+			keyword: CHUNK_END_KEYWORD
+		});
+	}
+
+	async askOnce(prompt) {
+		// Requests that were already queued when the limit hit end up here.
+		this.assertNotLimited();
+		await this.assertNoPendingCaptcha();
+
+		let chatId = null;
+
+		try {
+			({ chatId } = await this.newChat());
+
+			const messages = this.planMessages(prompt);
+			let lastMessage = null;
+
+			if (messages.length > 1) {
+				console.log(
+					`[${nowIso()}] [CHUNK] prompt of ${prompt.length} chars sent as ${messages.length} parts ` +
+					`(largest ${Math.max(...messages.map((message) => message.length))} chars; ` +
+					`CHUNK_THRESHOLD_CHARS=${CHUNK_THRESHOLD_CHARS} CHUNK_SIZE_WORDS=${CHUNK_SIZE_WORDS} ` +
+					`CHUNK_MAX_CHARS=${CHUNK_MAX_CHARS || 'off'} CHUNK_INTERVAL_MS=${CHUNK_INTERVAL_MS})`
+				);
+			}
+
+			for (const [index, message] of messages.entries()) {
+				const sentAt = Date.now();
+
+				({ lastMessage } = await this.sendMessage(chatId, message));
+
+				// Safeguard in case the notice slipped past the completion wait. This also
+				// stops the remaining chunks from being sent.
+				this.throwIfNotice(lastMessage?.botText);
+
+				if (index < messages.length - 1) {
+					// Each part gets a short acknowledgement from Google; only the
+					// reply to the final part is the real answer.
+					const ack = lastMessage?.botText ?? '';
+
+					console.log(
+						`[${nowIso()}] [CHUNK] part ${index + 1}/${messages.length} sent, ack=${JSON.stringify(ack.slice(0, 60))}` +
+						(/received/i.test(ack) ? '' : ' (not a RECEIVED acknowledgement)')
+					);
+
+					const wait = CHUNK_INTERVAL_MS - (Date.now() - sentAt);
+
+					if (wait > 0) {
+						await new Promise((resolve) => setTimeout(resolve, wait));
+					}
+				}
+			}
+
+			return lastMessage;
+		} catch (error) {
+			if (error instanceof CaptchaRequiredError && chatId) {
+				// raiseCaptcha owns the tab now; leave it open so the CAPTCHA can be solved.
+				this.chats.delete(chatId);
+				chatId = null;
+			}
+
+			throw error;
+		} finally {
+			if (chatId) {
+				await this.discardChat(chatId);
+			}
+		}
+	}
+
+	async discardChat(chatId) {
+		const chat = this.chats.get(chatId);
+
+		if (!chat) {
+			return;
+		}
+
+		// Forget the chat first so a failed close can never leak a map entry.
+		this.chats.delete(chatId);
+
+		try {
+			await chat.page.close();
+		} catch (error) {
+			console.error(`[${nowIso()}] [ERROR] [DISCARD_CHAT] ${error.stack || error.message}`);
+		}
+	}
+
+	/** Throws the matching error if the reply is one of Google's notices (limit / session timeout). */
+	throwIfNotice(text) {
+		if (isLimitText(text)) {
+			throw this.raiseLimit(text);
+		}
+
+		if (isSessionExpiredText(text)) {
+			console.error(`[${nowIso()}] [SESSION] Google reported a timed-out session: ${JSON.stringify(String(text).slice(0, 120))}`);
+			throw new SessionExpiredError(text);
+		}
+	}
+
+	/** Starts (or extends) the pause and returns the error to throw. */
+	raiseLimit(notice) {
+		const error = new UsageLimitError(notice);
+
+		this.limitState = error;
+
+		console.error(
+			`[${nowIso()}] [LIMIT] Google AI Mode usage limit reached: ${JSON.stringify(error.notice)}. ` +
+			`Pausing all requests until ${new Date(error.resetAt).toISOString()}` +
+			`${error.resetTimeKnown ? '' : ' (estimated, no readable reset time)'}.`
+		);
+
+		return error;
+	}
+
+	/** Throws a fresh UsageLimitError while paused; clears the pause once it has expired. */
+	assertNotLimited() {
+		const state = this.limitState;
+
+		if (!state) {
+			return;
+		}
+
+		if (Date.now() >= state.resetAt) {
+			console.log(`[${nowIso()}] [LIMIT] Pause over, accepting requests again.`);
+			this.limitState = null;
+			return;
+		}
+
+		const error = new UsageLimitError(state.notice, state.detectedAt);
+
+		error.resetAt = state.resetAt;
+		error.resetTimeKnown = state.resetTimeKnown;
+		error.message = error.describe();
+
+		throw error;
+	}
+
+	getLimitStatus() {
+		const state = this.limitState;
+
+		if (!state || Date.now() >= state.resetAt) {
+			return { limited: false };
+		}
+
+		return {
+			limited: true,
+			notice: state.notice,
+			detected_at: new Date(state.detectedAt).toISOString(),
+			resets_at: new Date(state.resetAt).toISOString(),
+			retry_after_seconds: state.retryAfterSeconds(),
+			reset_time_estimated: !state.resetTimeKnown
+		};
+	}
+
+	clearLimit() {
+		this.limitState = null;
+	}
+
+	isCaptchaPage(page) {
+		try {
+			const { hostname, pathname } = new URL(page.url());
+
+			return hostname.includes('google.') && pathname.startsWith(CAPTCHA_PATH_PREFIX);
+		} catch (_) {
+			return false;
+		}
+	}
+
+	raiseCaptcha(page) {
+		this.captchaState = { page, detectedAt: Date.now() };
+
+		if (this.headless) {
+			// Nobody can solve it in a headless tab, so do not let tabs pile up.
+			page.close().catch(() => {});
+		}
+
+		return new CaptchaRequiredError();
+	}
+
+	async assertNoPendingCaptcha() {
+		const state = this.captchaState;
+
+		if (!state) {
+			return;
+		}
+
+		if (this.headless) {
+			if (Date.now() - state.detectedAt < CAPTCHA_COOLDOWN_MS) {
+				throw new CaptchaRequiredError();
+			}
+
+			this.captchaState = null;
+			return;
+		}
+
+		const { page } = state;
+
+		if (!page.isClosed() && this.isCaptchaPage(page)) {
+			throw new CaptchaRequiredError();
+		}
+
+		// The CAPTCHA was solved (the tab left /sorry/) or the tab was closed by hand.
+		if (!page.isClosed()) {
+			await page.close().catch(() => {});
+		}
+
+		this.captchaState = null;
+	}
+
+	async readLastMessage(chatId) {
+		const conversation = await this.readConversation(chatId);
+		return conversation.at(-1) ?? null;
+	}
 }

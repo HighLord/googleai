@@ -5,8 +5,8 @@ export const SELECTORS = {
   chatBox: 'div > div.qJYHHd.mp0vvc',
   conversationBlocks: 'div.tonYlb',
   userText: 'div.ilZyRc.R7mRQb span.VndcI.veK2kb > span',
-  botReply: 'div.mZJni.Dn7Fzd',
-  completionMarker: 'div.v4bSkd',
+  botReply: 'div.mZJni',
+  liveRegion: '[aria-live]',
   removableBlocks: [
     'div.ZFcyjd',
     'div.DBd2Wb'
