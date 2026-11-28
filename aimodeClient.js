@@ -20,12 +20,12 @@ const DEFAULT_USER_DATA_DIR = path.resolve('data', 'sessions', 'google-profile')
 const MIN_TRUNCATED_PREFIX_LENGTH = 20;
 // Headless browsers cannot be solved by hand, so refuse new requests for a while
 // instead of hammering Google while a CAPTCHA is outstanding.
-const CAPTCHA_COOLDOWN_MS = 60000;
+const CAPTCHA_COOLDOWN_MS = 80000;
 const CAPTCHA_PATH_PREFIX = '/sorry/';
 const CAPTCHA_MESSAGE =
 	'Google is asking for a CAPTCHA. Run with HEADLESS=false, solve it in the browser window, then retry.';
 
-const COMPLETION_TIMEOUT_MS = 90000;
+const COMPLETION_TIMEOUT_MS = 100000;
 const COMPLETION_POLL_INTERVAL_MS = 300;
 // Text must stop changing this long once Google announces the answer is ready.
 // Google can announce "ready" before trailing content (code blocks, lists) has
