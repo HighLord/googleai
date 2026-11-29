@@ -179,11 +179,20 @@ export function buildPrompt(messages, tools = []) {
 
 // The client's own messages are validated first, so adding the saved system
 // prompt can never turn an invalid request into a valid-looking one.
+// Returns the prompt to send and the saved system prompt that was added to it ('' when
+// none was), so a chunked prompt can repeat it in its final part.
 function buildPromptWithSystemPrompt(messages, apiSettings, tools) {
   const clientPrompt = buildPrompt(messages, tools);
   const withSystemPrompt = applyApiSystemPrompt(messages, apiSettings);
 
-  return withSystemPrompt === messages ? clientPrompt : buildPrompt(withSystemPrompt, tools);
+  if (withSystemPrompt === messages) {
+    return { prompt: clientPrompt, systemPrompt: '' };
+  }
+
+  return {
+    prompt: buildPrompt(withSystemPrompt, tools),
+    systemPrompt: withSystemPrompt[0].content
+  };
 }
 
 function estimateTokens(text) {
@@ -435,12 +444,18 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
     try {
       const body = req.body ?? {};
       const tools = body.tool_choice === 'none' ? [] : normalizeTools(body.tools, body.functions);
-      const prompt = buildPromptWithSystemPrompt(body.messages, getApiSettings?.(), tools);
+      const apiSettings = getApiSettings?.();
+      const { prompt, systemPrompt } = buildPromptWithSystemPrompt(body.messages, apiSettings, tools);
+
+      console.log(
+        `[${new Date().toISOString()}] [SYSTEM_PROMPT] api saved=${apiSettings?.systemPrompt ? `${apiSettings.systemPrompt.length} chars` : 'none'}` +
+        ` mode=${apiSettings?.mode ?? '-'} applied=${Boolean(systemPrompt)}`
+      );
 
       let rawAnswer = '';
 
       for (let attempt = 0; attempt <= NO_RESPONSE_RETRIES; attempt++) {
-        const lastMessage = await client.ask(prompt);
+        const lastMessage = await client.ask(prompt, { systemPrompt });
         rawAnswer = lastMessage?.botText?.trim() ?? '';
 
         const noAnswer = !rawAnswer || (rawAnswer.length < 200 && NO_RESPONSE_PATTERN.test(rawAnswer));

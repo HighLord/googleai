@@ -324,6 +324,12 @@ app.post('/chat/:chatId/message', async (req, res) => {
     const meta = chatMeta.get(chatId) ?? { started: false, systemPrompt: '', firstUserText: '' };
     const systemPrompt = meta.started ? '' : settings.get().chat.systemPrompt;
 
+    if (!meta.started) {
+      console.log(
+        `[${new Date().toISOString()}] [SYSTEM_PROMPT] chat saved=${settings.get().chat.systemPrompt ? `${systemPrompt.length} chars` : 'none'} applied=${Boolean(systemPrompt)}`
+      );
+    }
+
     const result = await client.sendMessage(chatId, composeChatMessage(systemPrompt, message));
 
     if (!meta.started) {

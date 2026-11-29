@@ -25,8 +25,23 @@ const CAPTCHA_PATH_PREFIX = '/sorry/';
 const CAPTCHA_MESSAGE =
 	'Google is asking for a CAPTCHA. Run with HEADLESS=false, solve it in the browser window, then retry.';
 
-const COMPLETION_TIMEOUT_MS = 90000;
+// A very long answer (hundreds of lines of code) can take many minutes to type out, so
+// the wait is not a fixed total. It fails when nothing on the page changes for
+// COMPLETION_IDLE_TIMEOUT_MS (restarted by every new piece of text), or at the absolute
+// ceiling COMPLETION_TIMEOUT_MS as a last resort against a page that never settles.
+const COMPLETION_TIMEOUT_MS = readMsEnv('COMPLETION_TIMEOUT_MS', 600000);
+const COMPLETION_IDLE_TIMEOUT_MS = readMsEnv('COMPLETION_IDLE_TIMEOUT_MS', 120000);
+// Google can pause for several seconds in the middle of a long code block. Once the
+// answer is at least LONG_ANSWER_CHARS long, the "text stopped changing" waits below
+// are multiplied by LONG_ANSWER_STABLE_FACTOR so a pause is not taken for the end.
+const LONG_ANSWER_CHARS = readMsEnv('LONG_ANSWER_CHARS', 3000);
+const LONG_ANSWER_STABLE_FACTOR = Math.max(1, readMsEnv('LONG_ANSWER_STABLE_FACTOR', 3));
 const COMPLETION_POLL_INTERVAL_MS = 300;
+// Opening a chat: how long the AI Mode page may take to load and show its prompt box.
+// Generous because a slow network is the usual reason this fails. Override with PAGE_LOAD_TIMEOUT_MS.
+const PAGE_LOAD_TIMEOUT_MS = readMsEnv('PAGE_LOAD_TIMEOUT_MS', 50000);
+// Sending a message: how long to wait for the prompt box and the send button to be usable.
+const UI_WAIT_TIMEOUT_MS = readMsEnv('UI_WAIT_TIMEOUT_MS', 30000);
 // Text must stop changing this long once Google announces the answer is ready.
 // Google can announce "ready" before trailing content (code blocks, lists) has
 // rendered, so this is deliberately generous. Override with READY_STABLE_MS.
@@ -41,19 +56,23 @@ const CHUNK_INTERVAL_MS = readMsEnv('CHUNK_INTERVAL_MS', 3500);
 const CHUNK_END_KEYWORD = process.env.CHUNK_END_KEYWORD || '<<END_OF_MESSAGE>>';
 
 // Google answers an over-long message with a notice that is not in the reply
-// element, so without this the wait would run until the 90 s timeout. The text
+// element, so without this the wait would run until the completion timeout. The text
 // is locale dependent: set TOO_LONG_PATTERN (a regex source) if yours differs.
 const TOO_LONG_PATTERN = process.env.TOO_LONG_PATTERN || 'message is too long|try shortening it';
 // Optional extra cap on the characters in one chunk; 0 (default) = only CHUNK_SIZE_WORDS applies.
 const CHUNK_MAX_CHARS = readMsEnv('CHUNK_MAX_CHARS', 0);
 
-const FALLBACK_STABLE_MS = readMsEnv('FALLBACK_STABLE_MS', 8000);
+const FALLBACK_STABLE_MS = readMsEnv('FALLBACK_STABLE_MS', 12000);
 // How many times a request is retried in a fresh tab after Google says the session timed out.
 const SESSION_EXPIRED_RETRIES = readMsEnv('SESSION_EXPIRED_RETRIES', 1);
 // When Google shows its usage-limit notice, closing the whole browser and starting it
 // again normally clears it. This is how many times one request may do that before the
 // pause is kept. 0 turns it off.
 const LIMIT_BROWSER_RESETS = readMsEnv('LIMIT_BROWSER_RESETS', 1);
+// By default a limit notice never blocks later requests: each one is sent to Google, which
+// is the only one that knows whether the limit is still on, and a normal answer clears the
+// flag. Set LIMIT_BLOCK_REQUESTS=true to refuse requests until the announced reset time.
+const LIMIT_BLOCK_REQUESTS = String(process.env.LIMIT_BLOCK_REQUESTS ?? '').toLowerCase() === 'true';
 // A CAPTCHA in a visible browser is waited for this long, then the interrupted message
 // is sent again in the same tab. After CAPTCHA_RESEND_ATTEMPTS the request gives up.
 const CAPTCHA_SOLVE_TIMEOUT_MS = readMsEnv('CAPTCHA_SOLVE_TIMEOUT_MS', 300000);
@@ -87,8 +106,8 @@ export class MessageTooLongError extends Error {
 }
 
 export class CompletionTimeoutError extends Error {
-	constructor(timeoutMs) {
-		super(`AI Mode response did not complete within ${timeoutMs}ms`);
+	constructor(timeoutMs, reason = '') {
+		super(`AI Mode response did not complete within ${timeoutMs}ms${reason}`);
 		this.name = 'CompletionTimeoutError';
 	}
 }
@@ -113,6 +132,359 @@ function shortText(text, maxLength = 160) {
  * Runs inside the browser page. Must stay self-contained: no references to
  * module-level variables, because Playwright serializes it.
  */
+// Runs inside the page (Playwright serialises it), so it may only use page globals and its
+// own argument. Exported so the text extraction can be tested against a DOM.
+export function captureConversation(selectors) {
+	// Turns the reply element into text laid out the way Google shows it: paragraphs and
+	// lines on their own lines, bullets as "* ", headings, tables, bold and fenced code.
+	// innerText cannot be used on a detached clone (it falls back to textContent and loses
+	// every line break), so the live element is walked and the removable blocks are skipped.
+	// Text inside a node is kept verbatim, so tool-call JSON and code keep their layout.
+	const extractReplyText = (root, removableSelectors) => {
+		const SKIPPED_TAGS = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'SVG']);
+		const INLINE_DISPLAYS = new Set([
+			'inline', 'inline-block', 'inline-flex', 'inline-grid', 'inline-table', 'contents', 'ruby', 'ruby-text', 'ruby-base'
+		]);
+
+		let buf = '';
+		let pending = 0;
+		let fenceDepth = 0;
+		const lists = [];
+
+		const requestBreak = (count) => {
+			pending = Math.max(pending, count);
+		};
+
+		// Writes the line breaks owed between two blocks: trailing spaces go, and the gap is
+		// exactly `pending` newlines however many blocks ended at the same place.
+		const flushBreaks = () => {
+			if (pending > 0 && buf) {
+				buf = buf.replace(/\s+$/, '') + '\n'.repeat(pending);
+			}
+
+			pending = 0;
+		};
+
+		const emitText = (raw) => {
+			let text = raw.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ');
+
+			if (fenceDepth === 0) {
+				if (!text.trim()) {
+					text = ' ';
+				}
+
+				if (pending > 0 || buf === '' || /\s$/.test(buf)) {
+					text = text.replace(/^\s+/, '');
+				}
+			}
+
+			if (!text) {
+				return;
+			}
+
+			flushBreaks();
+			buf += text;
+		};
+
+		const wrapInline = (render, walkChildren) => {
+			flushBreaks();
+
+			const before = buf;
+
+			walkChildren();
+
+			if (!buf.startsWith(before)) {
+				return;
+			}
+
+			const inner = buf.slice(before.length);
+			const core = inner.trim();
+
+			if (!core) {
+				return;
+			}
+
+			buf = before + inner.match(/^\s*/)[0] + render(core) + inner.match(/\s*$/)[0];
+		};
+
+		const cellText = (cell) => {
+			const savedBuf = buf;
+			const savedPending = pending;
+
+			buf = '';
+			pending = 0;
+			cell.childNodes.forEach(walk);
+
+			const text = buf.replace(/\s*\n\s*/g, ' ').trim().replace(/\|/g, '\\|');
+
+			buf = savedBuf;
+			pending = savedPending;
+
+			return text;
+		};
+
+		const walk = (node) => {
+			if (node.nodeType === 3) {
+				emitText(node.nodeValue ?? '');
+				return;
+			}
+
+			if (node.nodeType !== 1) {
+				return;
+			}
+
+			const el = node;
+
+			if (el !== root && removableSelectors.some((selector) => el.matches(selector))) {
+				return;
+			}
+
+			const tag = el.tagName.toUpperCase();
+
+			if (SKIPPED_TAGS.has(tag)) {
+				return;
+			}
+
+			const style = getComputedStyle(el);
+
+			if (style.display === 'none') {
+				return;
+			}
+
+			const walkChildren = () => el.childNodes.forEach(walk);
+			const gap = lists.length > 0 ? 1 : 2;
+
+			if (tag === 'BR') {
+				if (buf) {
+					flushBreaks();
+					buf += '\n';
+				}
+
+				return;
+			}
+
+			if (tag === 'HR') {
+				requestBreak(2);
+				flushBreaks();
+				buf += '---';
+				requestBreak(2);
+				return;
+			}
+
+			const headingLevel = /^H([1-6])$/.exec(tag)?.[1]
+				?? (el.getAttribute('role') === 'heading' ? Math.min(6, Number(el.getAttribute('aria-level')) || 3) : null);
+
+			if (headingLevel && fenceDepth === 0) {
+				requestBreak(2);
+				flushBreaks();
+				buf += `${'#'.repeat(Number(headingLevel))} `;
+				walkChildren();
+				requestBreak(2);
+				return;
+			}
+
+			const isCodeBlock = tag === 'PRE'
+				|| (tag === 'CODE' && !INLINE_DISPLAYS.has(style.display) && (el.textContent ?? '').includes('\n'));
+
+			if (isCodeBlock && fenceDepth === 0) {
+				const language = /language-([\w+#.-]+)/.exec(`${el.className} ${el.querySelector('code')?.className ?? ''}`)?.[1] ?? '';
+
+				requestBreak(2);
+				flushBreaks();
+				buf += `\`\`\`${language}\n`;
+				fenceDepth += 1;
+				walkChildren();
+				fenceDepth -= 1;
+				buf = `${buf.replace(/\s+$/, '')}\n\`\`\``;
+				requestBreak(2);
+				return;
+			}
+
+			if (tag === 'UL' || tag === 'OL') {
+				requestBreak(gap);
+				lists.push({ ordered: tag === 'OL', next: Number(el.getAttribute('start')) || 1 });
+				walkChildren();
+				lists.pop();
+				requestBreak(lists.length > 0 ? 1 : 2);
+				return;
+			}
+
+			if (tag === 'LI' || style.display === 'list-item') {
+				const list = lists.at(-1);
+				const marker = list?.ordered ? `${list.next++}. ` : '* ';
+
+				requestBreak(1);
+				flushBreaks();
+				buf += `${'  '.repeat(Math.max(0, lists.length - 1))}${marker}`;
+				walkChildren();
+				requestBreak(1);
+				return;
+			}
+
+			if (tag === 'BLOCKQUOTE' && fenceDepth === 0) {
+				requestBreak(gap);
+				flushBreaks();
+
+				const before = buf;
+
+				walkChildren();
+
+				if (buf.startsWith(before)) {
+					buf = before + buf.slice(before.length).split('\n').map((line) => `> ${line}`).join('\n');
+				}
+
+				requestBreak(gap);
+				return;
+			}
+
+			if (tag === 'TABLE' && fenceDepth === 0) {
+				const rows = [...el.querySelectorAll('tr')].map((row) =>
+					[...row.children]
+						.filter((cell) => /^(TD|TH)$/.test(cell.tagName.toUpperCase()))
+						.map(cellText)
+				).filter((cells) => cells.length > 0);
+
+				requestBreak(2);
+				flushBreaks();
+
+				if (rows.length > 1) {
+					rows.splice(1, 0, rows[0].map(() => '---'));
+				}
+
+				buf += rows.map((cells) => `| ${cells.join(' | ')} |`).join('\n');
+				requestBreak(2);
+				return;
+			}
+
+			if (fenceDepth === 0 && (tag === 'STRONG' || tag === 'B')) {
+				wrapInline((text) => `**${text}**`, walkChildren);
+				return;
+			}
+
+			if (fenceDepth === 0 && tag === 'CODE') {
+				wrapInline((text) => `\`${text}\``, walkChildren);
+				return;
+			}
+
+			const isBlock = tag === 'P' || !INLINE_DISPLAYS.has(style.display);
+
+			if (!isBlock) {
+				walkChildren();
+				return;
+			}
+
+			requestBreak(tag === 'P' ? gap : 1);
+			walkChildren();
+			requestBreak(tag === 'P' ? gap : 1);
+		};
+
+		walk(root);
+
+		return buf.trim();
+	};
+
+	const chatBox = document.querySelector(selectors.chatBox);
+
+	// Fall back to the whole document so a stale chatBox selector
+	// cannot silently hide an answer that is on the page.
+	const blocks = [
+		...(chatBox ?? document).querySelectorAll(selectors.conversationBlocks)
+	];
+
+	const conversation = blocks.map((block, index) => {
+		const userNode = block.querySelector(selectors.userText);
+		const replyNode = block.querySelector(selectors.botReply);
+
+		const userText = userNode?.innerText?.trim() ?? '';
+
+		let botText = '';
+		const rawLength = replyNode?.innerText?.trim().length ?? 0;
+
+		if (replyNode) {
+			botText = extractReplyText(replyNode, selectors.removableBlocks);
+		}
+
+		const ignoredLinkHrefs = selectors.ignoredLinkHrefs ?? [];
+
+		const links = replyNode
+			? [
+				...new Map(
+					[...replyNode.querySelectorAll('a[href]')]
+						.map((a) => ({
+							text: a.innerText?.trim() ?? '',
+							href: a.href
+						}))
+						.filter((link) => {
+							return !ignoredLinkHrefs.some((ignoredHref) => {
+								return link.href === ignoredHref || link.href.startsWith(ignoredHref);
+							});
+						})
+						.map((link) => [link.href, link])
+				).values()
+			].sort((a, b) => {
+				const hrefCompare = a.href.localeCompare(b.href);
+
+				if (hrefCompare !== 0) {
+					return hrefCompare;
+				}
+
+				return a.text.localeCompare(b.text);
+			})
+			: [];
+
+		// Diagnostics only: text that sits in this turn but outside the reply
+		// node (a code block rendered in a sibling container would show up here).
+		let outsideReply = [];
+
+		if (selectors.__debug) {
+			const found = [];
+
+			const walk = (element) => {
+				for (const child of element.children) {
+					if (child === replyNode) {
+						continue;
+					}
+
+					if (replyNode && child.contains(replyNode)) {
+						walk(child);
+						continue;
+					}
+
+					const text = child.innerText?.trim() ?? '';
+
+					if (text) {
+						found.push({
+							node: `${child.tagName.toLowerCase()}.${String(child.className).trim().replace(/\s+/g, '.')}`,
+							length: text.length,
+							preview: text.slice(0, 80)
+						});
+					}
+				}
+			};
+
+			walk(block);
+			outsideReply = found.slice(0, 15);
+		}
+
+		return {
+			index,
+			userText,
+			botText,
+			links,
+			// Diagnostics only.
+			rawLength,
+			blockLength: block.innerText?.trim().length ?? 0,
+			outsideReply
+		};
+	});
+
+	return {
+		foundChatBox: Boolean(chatBox),
+		blocksCount: blocks.length,
+		conversation
+	};
+}
+
 function captureCompletionSnapshot({
 	selectors,
 	expectedUserText,
@@ -385,7 +757,7 @@ export class AiModeClient {
 
 			await page.goto(AIMODE_URL, {
 				waitUntil: 'domcontentloaded',
-				timeout: 10000
+				timeout: PAGE_LOAD_TIMEOUT_MS
 			});
 
 			await this.acceptCookiesIfPresent(page);
@@ -397,7 +769,7 @@ export class AiModeClient {
 
 			await textarea.waitFor({
 				state: 'visible',
-				timeout: 10000
+				timeout: PAGE_LOAD_TIMEOUT_MS
 			});
 
 			const chatId = crypto.randomUUID();
@@ -461,7 +833,7 @@ export class AiModeClient {
 
 			await textarea.waitFor({
 				state: 'visible',
-				timeout: 10000
+				timeout: UI_WAIT_TIMEOUT_MS
 			});
 
 			await textarea.click();
@@ -531,7 +903,7 @@ export class AiModeClient {
 
 			await sendButton.waitFor({
 				state: 'visible',
-				timeout: 10000
+				timeout: UI_WAIT_TIMEOUT_MS
 			});
 
 			// A repeated prompt must not match the previous turn's finished answer.
@@ -543,6 +915,9 @@ export class AiModeClient {
 
 			const conversation = await this.readConversation(chatId);
 			const lastMessage = conversation.at(-1) ?? null;
+
+			// waitForCompletionMarker throws on a limit notice, so reaching here means a real reply.
+			this.noteAnswered();
 
 			return {
 				completion,
@@ -569,7 +944,7 @@ export class AiModeClient {
 		page,
 		expectedUserText,
 		minBlockIndex = 0,
-		timeoutMs = COMPLETION_TIMEOUT_MS
+		{ maxMs = COMPLETION_TIMEOUT_MS, idleMs = COMPLETION_IDLE_TIMEOUT_MS } = {}
 	) {
 		const start = Date.now();
 
@@ -581,7 +956,19 @@ export class AiModeClient {
 		let readySignalArmed = false;
 
 		try {
-			while (Date.now() - start < timeoutMs) {
+			while (true) {
+				const checkedAt = Date.now();
+
+				if (checkedAt - start >= maxMs) {
+					throw new CompletionTimeoutError(maxMs);
+				}
+
+				// lastChangeAt moves every time the answer grows, so a long answer that keeps
+				// typing is never cut off; only a page that has gone quiet is.
+				if (checkedAt - lastChangeAt >= idleMs) {
+					throw new CompletionTimeoutError(idleMs, ' (nothing on the page changed in that time)');
+				}
+
 				if (this.isCaptchaPage(page)) {
 					throw this.raiseCaptcha(page);
 				}
@@ -621,10 +1008,11 @@ export class AiModeClient {
 
 					const stableMs = now - lastChangeAt;
 					const readySignalTrusted = readySignalArmed && snapshot.readyAnnounced;
+					const stableFactor = snapshot.botText.length >= LONG_ANSWER_CHARS ? LONG_ANSWER_STABLE_FACTOR : 1;
 
-					const completionSignal = readySignalTrusted && stableMs >= READY_SIGNAL_STABLE_MS
+					const completionSignal = readySignalTrusted && stableMs >= READY_SIGNAL_STABLE_MS * stableFactor
 						? 'aria-live-ready'
-						: stableMs >= FALLBACK_STABLE_MS
+						: stableMs >= FALLBACK_STABLE_MS * stableFactor
 							? 'text-stable'
 							: null;
 
@@ -644,8 +1032,6 @@ export class AiModeClient {
 
 				await page.waitForTimeout(COMPLETION_POLL_INTERVAL_MS);
 			}
-
-			throw new CompletionTimeoutError(timeoutMs);
 		} catch (error) {
 			if (
 				error instanceof CaptchaRequiredError ||
@@ -706,116 +1092,7 @@ export class AiModeClient {
 
 		try {
 
-			const conversation = await page.evaluate((selectors) => {
-				const chatBox = document.querySelector(selectors.chatBox);
-
-				// Fall back to the whole document so a stale chatBox selector
-				// cannot silently hide an answer that is on the page.
-				const blocks = [
-					...(chatBox ?? document).querySelectorAll(selectors.conversationBlocks)
-				];
-
-				const conversation = blocks.map((block, index) => {
-					const userNode = block.querySelector(selectors.userText);
-					const replyNode = block.querySelector(selectors.botReply);
-
-					const userText = userNode?.innerText?.trim() ?? '';
-
-					let botText = '';
-					const rawLength = replyNode?.innerText?.trim().length ?? 0;
-
-					if (replyNode) {
-						const clonedReply = replyNode.cloneNode(true);
-
-						for (const removableSelector of selectors.removableBlocks) {
-							clonedReply
-								.querySelectorAll(removableSelector)
-								.forEach(node => node.remove());
-						}
-
-						botText = clonedReply.innerText?.trim() ?? '';
-					}
-
-					const ignoredLinkHrefs = selectors.ignoredLinkHrefs ?? [];
-
-					const links = replyNode
-						? [
-							...new Map(
-								[...replyNode.querySelectorAll('a[href]')]
-									.map((a) => ({
-										text: a.innerText?.trim() ?? '',
-										href: a.href
-									}))
-									.filter((link) => {
-										return !ignoredLinkHrefs.some((ignoredHref) => {
-											return link.href === ignoredHref || link.href.startsWith(ignoredHref);
-										});
-									})
-									.map((link) => [link.href, link])
-							).values()
-						].sort((a, b) => {
-							const hrefCompare = a.href.localeCompare(b.href);
-
-							if (hrefCompare !== 0) {
-								return hrefCompare;
-							}
-
-							return a.text.localeCompare(b.text);
-						})
-						: [];
-
-					// Diagnostics only: text that sits in this turn but outside the reply
-					// node (a code block rendered in a sibling container would show up here).
-					let outsideReply = [];
-
-					if (selectors.__debug) {
-						const found = [];
-
-						const walk = (element) => {
-							for (const child of element.children) {
-								if (child === replyNode) {
-									continue;
-								}
-
-								if (replyNode && child.contains(replyNode)) {
-									walk(child);
-									continue;
-								}
-
-								const text = child.innerText?.trim() ?? '';
-
-								if (text) {
-									found.push({
-										node: `${child.tagName.toLowerCase()}.${String(child.className).trim().replace(/\s+/g, '.')}`,
-										length: text.length,
-										preview: text.slice(0, 80)
-									});
-								}
-							}
-						};
-
-						walk(block);
-						outsideReply = found.slice(0, 15);
-					}
-
-					return {
-						index,
-						userText,
-						botText,
-						links,
-						// Diagnostics only.
-						rawLength,
-						blockLength: block.innerText?.trim().length ?? 0,
-						outsideReply
-					};
-				});
-
-				return {
-					foundChatBox: Boolean(chatBox),
-					blocksCount: blocks.length,
-					conversation
-				};
-			}, { ...SELECTORS, __debug: DEBUG_ANSWER });
+			const conversation = await page.evaluate(captureConversation, { ...SELECTORS, __debug: DEBUG_ANSWER });
 
 			if (DEBUG_ANSWER) {
 				const last = conversation.conversation.at(-1);
@@ -846,7 +1123,11 @@ export class AiModeClient {
 	 * parsed answer and always closes the tab afterwards (except while a CAPTCHA
 	 * is waiting to be solved by hand).
 	 */
-	async ask(prompt) {
+	/**
+	 * systemPrompt: the saved API system prompt, when one was applied to this request. It is
+	 * repeated in the final part of a chunked prompt; unchunked prompts already contain it.
+	 */
+	async ask(prompt, { systemPrompt = '' } = {}) {
 		// Fail fast: do not queue (or open tabs) while the usage limit is active.
 		this.assertNotLimited();
 
@@ -858,7 +1139,7 @@ export class AiModeClient {
 				const generation = this.generation;
 
 				try {
-					return await this.askOnce(prompt);
+					return await this.askOnce(prompt, systemPrompt);
 				} catch (error) {
 					// The usage limit normally clears once the browser is closed and started again,
 					// so cancel the pause and retry on a fresh browser. The pause only stays if
@@ -910,8 +1191,9 @@ export class AiModeClient {
 		});
 	}
 
-	planMessages(prompt) {
+	planMessages(prompt, systemPrompt = '') {
 		return planMessages(prompt, {
+			systemPrompt,
 			thresholdChars: CHUNK_THRESHOLD_CHARS,
 			wordsPerPart: CHUNK_SIZE_WORDS,
 			maxChars: CHUNK_MAX_CHARS,
@@ -919,7 +1201,7 @@ export class AiModeClient {
 		});
 	}
 
-	async askOnce(prompt) {
+	async askOnce(prompt, systemPrompt = '') {
 		// Requests that were already queued when the limit hit end up here.
 		this.assertNotLimited();
 		await this.assertNoPendingCaptcha();
@@ -929,7 +1211,7 @@ export class AiModeClient {
 		try {
 			({ chatId } = await this.newChat());
 
-			const messages = this.planMessages(prompt);
+			const messages = this.planMessages(prompt, systemPrompt);
 			let lastMessage = null;
 
 			if (messages.length > 1) {
@@ -1107,8 +1389,10 @@ export class AiModeClient {
 
 		console.error(
 			`[${nowIso()}] [LIMIT] Google AI Mode usage limit reached: ${JSON.stringify(error.notice)}. ` +
-			`Pausing all requests until ${new Date(error.resetAt).toISOString()}` +
-			`${error.resetTimeKnown ? '' : ' (estimated, no readable reset time)'}.`
+			(LIMIT_BLOCK_REQUESTS
+				? `Pausing all requests until ${new Date(error.resetAt).toISOString()}` +
+					`${error.resetTimeKnown ? '' : ' (estimated, no readable reset time)'}.`
+				: 'Not blocking requests: the next one asks Google again.')
 		);
 
 		return error;
@@ -1125,6 +1409,11 @@ export class AiModeClient {
 		if (Date.now() >= state.resetAt) {
 			console.log(`[${nowIso()}] [LIMIT] Pause over, accepting requests again.`);
 			this.limitState = null;
+			return;
+		}
+
+		// Google decides, not a stored timer: the request goes through and finds out.
+		if (!LIMIT_BLOCK_REQUESTS) {
 			return;
 		}
 
@@ -1150,8 +1439,18 @@ export class AiModeClient {
 			detected_at: new Date(state.detectedAt).toISOString(),
 			resets_at: new Date(state.resetAt).toISOString(),
 			retry_after_seconds: state.retryAfterSeconds(),
-			reset_time_estimated: !state.resetTimeKnown
+			reset_time_estimated: !state.resetTimeKnown,
+			// False means the notice is only a record: requests are still sent to Google.
+			blocking: LIMIT_BLOCK_REQUESTS
 		};
+	}
+
+	/** Google answered normally, so any earlier limit notice no longer applies. */
+	noteAnswered() {
+		if (this.limitState) {
+			console.log(`[${nowIso()}] [LIMIT] Google answered normally, the limit is lifted.`);
+			this.limitState = null;
+		}
 	}
 
 	clearLimit() {

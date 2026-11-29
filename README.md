@@ -102,6 +102,7 @@ Open `http://localhost:3000`. The left rail has **New chat**, the list of open c
 
 - **New chat** opens a browser tab on Google AI Mode. This can take a few seconds.
 - Type a message and press **Enter** to send (**Shift+Enter** for a new line). Answers can take up to a minute while Google writes them.
+- Answers keep the layout Google shows: paragraphs and lines on their own lines, bullets as `* `, numbered lists, `#` headings, `**bold**`, `inline code`, tables as `|` rows and code blocks in ``` fences. The API returns the same text. Plain text inside a block is kept exactly as Google wrote it, so tool-call JSON and code indentation are not altered.
 - **Copy answer** copies the reply. **Sources** lists the links Google showed with the answer.
 - **Try again** appears under a failed message. **Refresh** re-reads the whole conversation from the tab. **Close chat** (or the **×** in the rail) closes the tab.
 - The chip at the top shows whether the chat system prompt was applied to this chat.
@@ -114,7 +115,7 @@ Two independent system prompts, edited on the **Settings** page and saved with *
 - **Chat**: sent with the first message of every *new* web chat. Chats that are already open keep the prompt they started with.
 - **API**: added to every `/v1/chat/completions` request. A mode decides what happens when the client also sends its own system message: *Put mine first, then theirs* (`always`), or *Use mine only when they send none* (`if_missing`).
 
-Google AI Mode has no system role, so both are sent as ordinary text inside the message, and how closely Google follows them varies. Each prompt is limited to 8000 characters and stored in `data/settings.json` (change the location with `SETTINGS_FILE`).
+Google AI Mode has no system role, so both are sent as ordinary text inside the message, and how closely Google follows them varies. The chat prompt travels with the first message of a new chat (the web app shows you your own text, not the combined text; look at the browser tab to see what Google received, or at the chip above the chat). The API prompt is added to the top of the request and, when the prompt is chunked, repeated in the final part. The terminal prints a `[SYSTEM_PROMPT]` line for each API request and each new chat, saying whether a saved prompt was applied. Each prompt is limited to 8000 characters and stored in `data/settings.json` (change the location with `SETTINGS_FILE`).
 
 ### Environment
 
@@ -234,7 +235,7 @@ Errors use the OpenAI shape `{ "error": { message, type, code } }`:
 | 502 | `empty_answer` | Google gave no text |
 | 503 | `captcha_required` | Google wants a CAPTCHA |
 | 503 | `session_expired` | Google's session timed out (retried once already); `Retry-After: 30` |
-| 504 | `timeout` | no finished answer within 90 seconds |
+| 504 | `timeout` | nothing on the page changed for `COMPLETION_IDLE_TIMEOUT_MS` (default 2 minutes), or the answer passed the `COMPLETION_TIMEOUT_MS` ceiling |
 | 500 | `internal_error` | anything else; check the terminal |
 
 ## Features in detail
@@ -249,7 +250,7 @@ Adherence is best effort. If Google ignores the format, you get a normal text re
 
 ### Long prompts (chunking)
 
-Some clients send very large prompts. With `CHUNK_THRESHOLD_CHARS` set, a prompt longer than that is cut into word-based parts and sent as consecutive messages in one fresh chat. Each part says it is part *i* of *n*, must not be answered yet, and should only be acknowledged with `RECEIVED i/n`. The last part ends with `CHUNK_END_KEYWORD` and tells Google to join the parts and answer. Only that final reply is returned. Each acknowledgement is a real Google reply, so *n* parts take about *n* normal round trips. The terminal prints a `[CHUNK]` line per part. Tune it with `CHUNK_SIZE_WORDS`, `CHUNK_MAX_CHARS` and `CHUNK_INTERVAL_MS`.
+Some clients send very large prompts. With `CHUNK_THRESHOLD_CHARS` set, a prompt longer than that is cut into word-based parts and sent as consecutive messages in one fresh chat. Each part says it is part *i* of *n*, must not be answered yet, and should only be acknowledged with `RECEIVED i/n`. The last part ends with `CHUNK_END_KEYWORD` and tells Google to join the parts and answer. Only that final reply is returned. The saved **API system prompt** is also repeated inside the final part, in a `SYSTEM INSTRUCTIONS` block just before Google is asked to answer, because the copy at the top of part 1 sits in a part Google was told not to act on. (If the client sent its own system message and the prompt mode is *Use mine only when they send none*, the saved prompt is not used and not repeated.) The final part is therefore up to 8000 characters longer than the others; lower `CHUNK_SIZE_WORDS` or `CHUNK_MAX_CHARS` if Google rejects it as too long. Each acknowledgement is a real Google reply, so *n* parts take about *n* normal round trips. The terminal prints a `[CHUNK]` line per part. Tune it with `CHUNK_SIZE_WORDS`, `CHUNK_MAX_CHARS` and `CHUNK_INTERVAL_MS`.
 
 ### Message too long
 
@@ -259,7 +260,11 @@ If Google shows its "That message is too long" notice, the wait stops immediatel
 
 When Google says you have hit your AI Mode limit, the wrapper first tries to clear it by **closing the whole browser and starting it again** on the same profile, then retries the request from scratch in a fresh tab. Restarting the browser normally lifts the limit. `LIMIT_BROWSER_RESETS` (default `1`) sets how many resets one request may use; `0` skips this and pauses straight away. Requests that arrive during the restart wait for it, and requests that were running on the old browser are retried once.
 
-Only if the notice comes back after the reset does the wrapper pause **all** requests until the announced reset time (plus `LIMIT_PAUSE_BUFFER_MS`), or for `LIMIT_FALLBACK_PAUSE_MS` when no time can be read. During the pause, requests fail at once with `429 usage_limit_reached` and a `Retry-After` header, and no tabs are opened. `GET /v1/limit` shows the status; `DELETE /v1/limit` ends the pause early. If the notice uses a time zone abbreviation the wrapper does not know, add it with `LIMIT_TZ_OFFSETS` (for example `WAT=60`).
+If the notice comes back after the reset, that request fails with `429 usage_limit_reached` (and a `Retry-After` header with the reset time Google quoted). **The server does not stay blocked.** The next request is sent to Google as usual, because only Google knows whether the limit is still on, and the first normal answer clears the limit record by itself. So if you fix the limit (for example by clearing data or signing in again), the very next request works; there is nothing to wait for or reset.
+
+`GET /v1/limit` shows the last notice (`blocking: false` means it is only a record); `DELETE /v1/limit` clears it. If the notice uses a time zone abbreviation the wrapper does not know, add it with `LIMIT_TZ_OFFSETS` (for example `WAT=60`).
+
+Set `LIMIT_BLOCK_REQUESTS=true` for the old behaviour: after a notice, all requests fail at once without opening a tab until the announced reset time (plus `LIMIT_PAUSE_BUFFER_MS`, or `LIMIT_FALLBACK_PAUSE_MS` when no time can be read). That protects the account from repeated attempts but also ignores a limit that has already been lifted, until you call `DELETE /v1/limit` or restart the server.
 
 A browser restart closes every tab, including open chats in the web app. This automatic reset applies to `/v1/chat/completions`; the web chat and `/chat/*` routes still just report the limit.
 
@@ -281,6 +286,7 @@ Resending in the same chat applies to `/v1/chat/completions`. A CAPTCHA in a web
 - **"No response available" fallback**: Google sometimes answers with its search fallback. The request is retried `NO_RESPONSE_RETRIES` times.
 - **"Session timed out"**: retried `SESSION_EXPIRED_RETRIES` times in a fresh tab.
 - **Answer detection**: the wrapper waits until Google announces the answer is ready *and* the text stops changing for `READY_STABLE_MS`; without that announcement it waits for `FALLBACK_STABLE_MS` of no change. Raise these if answers come back cut short. `DEBUG_ANSWER=true` logs how much of each answer cleanup removes.
+- **Very long answers**: there is no fixed time limit while Google is still typing. The wait only ends with a timeout when nothing on the page has changed for `COMPLETION_IDLE_TIMEOUT_MS` (every new piece of text restarts that clock), or at the ceiling `COMPLETION_TIMEOUT_MS` (10 minutes). Once an answer reaches `LONG_ANSWER_CHARS`, the "text stopped changing" waits are multiplied by `LONG_ANSWER_STABLE_FACTOR`, because Google can pause for several seconds in the middle of a long code block; the price is that a long answer is returned a few seconds later. A client that gives up waiting on its own (some have a read timeout of a minute or two) is a different problem: with `stream: true` the first byte only arrives once Google has finished, so raise that client's timeout.
 
 ## Configuration reference
 
@@ -306,6 +312,8 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | `BROWSER_LOCALE` | `it-IT` | Browser language |
 | `BROWSER_TIMEZONE` | `Europe/Rome` | Browser time zone |
 | `BROWSER_USER_AGENT` | unset | Custom user agent |
+| `PAGE_LOAD_TIMEOUT_MS` | `50000` | How long opening a new chat may take (page load and prompt box). Raise it on a slow network |
+| `UI_WAIT_TIMEOUT_MS` | `30000` | How long to wait for the prompt box and send button when sending a message |
 | `USER_DATA_DIR` | `./data/sessions/google-profile` | Browser profile folder (holds the Google login) |
 
 ### Request queue
@@ -323,7 +331,11 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | Variable | Default | Description |
 |---|---:|---|
 | `READY_STABLE_MS` | `2500` | No-change time required after Google announces the answer is ready |
-| `FALLBACK_STABLE_MS` | `8000` | No-change time required without that announcement |
+| `FALLBACK_STABLE_MS` | `12000` | No-change time required without that announcement |
+| `COMPLETION_IDLE_TIMEOUT_MS` | `120000` | Give up when nothing on the page changed for this long (restarted by every new piece of text) |
+| `COMPLETION_TIMEOUT_MS` | `600000` | Absolute ceiling for one answer, however long it keeps growing |
+| `LONG_ANSWER_CHARS` | `3000` | Answers at least this long use the longer waits |
+| `LONG_ANSWER_STABLE_FACTOR` | `3` | Multiplier for `READY_STABLE_MS` and `FALLBACK_STABLE_MS` on long answers |
 | `DEBUG_ANSWER` | `false` | Log answer-cleanup details |
 
 ### Long prompts
@@ -353,8 +365,9 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | `TOO_LONG_PATTERN` | `message is too long\|try shortening it` | Regex for the "too long" notice |
 | `LIMIT_PATTERN` | `hit your AI Mode limit\|come back at\s+[^\n]{0,30}to continue` | Regex for the usage-limit notice |
 | `SESSION_EXPIRED_PATTERN` | `^(?:your )?session (?:has )?timed out\b.{0,120}$` | Regex for the session-timeout notice |
-| `LIMIT_FALLBACK_PAUSE_MS` | `3600000` | Pause when the reset time cannot be read |
-| `LIMIT_PAUSE_BUFFER_MS` | `60000` | Extra wait after the announced reset time |
+| `LIMIT_BLOCK_REQUESTS` | `false` | `true` refuses requests until the announced reset time. `false` sends every request to Google and lets a normal answer clear the limit |
+| `LIMIT_FALLBACK_PAUSE_MS` | `3600000` | Only with `LIMIT_BLOCK_REQUESTS=true`: pause when the reset time cannot be read |
+| `LIMIT_PAUSE_BUFFER_MS` | `60000` | Only with `LIMIT_BLOCK_REQUESTS=true`: extra wait after the announced reset time |
 | `LIMIT_TZ_OFFSETS` | unset | Extra time zones, as `NAME=minutes`, comma separated |
 | `LIMIT_BROWSER_RESETS` | `1` | Browser restarts tried on the usage-limit notice before pausing (`0` = pause at once) |
 | `CAPTCHA_SOLVE_TIMEOUT_MS` | `300000` | Visible browser: how long to wait for a CAPTCHA to be solved |
@@ -406,10 +419,11 @@ This project is meant for use on your own machine.
 | Problem | What to try |
 |---|---|
 | `Service unreachable` in the web app | The server is not running. Start it and check the terminal |
-| Requests time out (`504`) | Run with `HEADLESS=false` and watch the tab. Google may be showing a CAPTCHA, a sign-in page or a changed layout |
+| Requests time out (`504`) | Run with `HEADLESS=false` and watch the tab. Google may be showing a CAPTCHA, a sign-in page or a changed layout. On a slow network raise `COMPLETION_IDLE_TIMEOUT_MS` |
+| Opening a chat fails with a Playwright `Timeout` error | The network is slow. Raise `PAGE_LOAD_TIMEOUT_MS` (page load and prompt box) or `UI_WAIT_TIMEOUT_MS` (sending) |
 | `503 captcha_required` | Set `HEADLESS=false` and solve the CAPTCHA in the open tab while the request waits. In headless mode it cannot be solved |
-| `429 usage_limit_reached` | The automatic browser restart did not clear it. Wait until `Retry-After`, or call `DELETE /v1/limit` if you know the limit is over |
-| Answers are cut short | Raise `READY_STABLE_MS` / `FALLBACK_STABLE_MS` |
+| `429 usage_limit_reached` | Google itself showed the limit notice, even after the automatic browser restart. Try again later; the server does not block, so the next request asks Google again. With `LIMIT_BLOCK_REQUESTS=true`, call `DELETE /v1/limit` if you know it is over |
+| Long answers are cut short or the tab closes while Google is still typing | Raise `LONG_ANSWER_STABLE_FACTOR` (or lower `LONG_ANSWER_CHARS`), and `COMPLETION_IDLE_TIMEOUT_MS` if the log says nothing changed for that long. For short answers raise `READY_STABLE_MS` / `FALLBACK_STABLE_MS` |
 | Answers are empty or wrong after a Google change | The selectors in `selectors.js` are probably stale. Run with `DEBUG_ANSWER=true` and look at the `[DOM_DIAGNOSTICS]` block the terminal prints on failure |
 | Tool calls come back as plain text | Check the `[TOOL_PARSE]` lines; Google did not follow the format |
 | `.env` edits do nothing | They apply after a restart. The Environment page shows which are pending |

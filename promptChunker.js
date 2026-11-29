@@ -51,7 +51,7 @@ export function splitIntoParts(text, wordsPerPart, maxChars = 0) {
   return parts;
 }
 
-export function wrapPart(part, index, total, keyword) {
+export function wrapPart(part, index, total, keyword, systemPrompt = '') {
   const position = `${index}/${total}`;
 
   if (index < total) {
@@ -68,6 +68,21 @@ export function wrapPart(part, index, total, keyword) {
     ].join('\n');
   }
 
+  // The saved system prompt also sits inside part 1, where Google was told not to
+  // act on it. Repeating it here, next to the request to answer, is what makes it count.
+  const systemBlock = systemPrompt
+    ? [
+      '----- SYSTEM INSTRUCTIONS (apply them to your reply) -----',
+      systemPrompt,
+      '----- END SYSTEM INSTRUCTIONS -----',
+      ''
+    ]
+    : [];
+
+  const systemReminder = systemPrompt
+    ? ' Also follow the SYSTEM INSTRUCTIONS block above in your reply.'
+    : '';
+
   return [
     `[PART ${index} OF ${total} - FINAL PART]`,
     `This is the final part of the long message (${total} parts in total).`,
@@ -77,13 +92,14 @@ export function wrapPart(part, index, total, keyword) {
     `----- END PART ${position} -----`,
     keyword,
     '',
-    `You have now received every part, ending with the keyword ${keyword}. Join parts 1 to ${total} in order into the single original message and respond to it now: follow the System instructions and the FUNCTION CALLING rules inside it exactly, and reply as the assistant to its final message. Do not reply with RECEIVED.`
+    ...systemBlock,
+    `You have now received every part, ending with the keyword ${keyword}. Join parts 1 to ${total} in order into the single original message and respond to it now: follow the System instructions and the FUNCTION CALLING rules inside it exactly, and reply as the assistant to its final message.${systemReminder} Do not reply with RECEIVED.`
   ].join('\n');
 }
 
 // Returns the messages to send, in order. A prompt that fits in one part is
 // returned unchanged.
-export function planMessages(prompt, { thresholdChars, wordsPerPart, maxChars = 0, keyword }) {
+export function planMessages(prompt, { thresholdChars, wordsPerPart, maxChars = 0, keyword, systemPrompt = '' }) {
   if (!thresholdChars || prompt.length <= thresholdChars) {
     return [prompt];
   }
@@ -94,5 +110,5 @@ export function planMessages(prompt, { thresholdChars, wordsPerPart, maxChars = 
     return [prompt];
   }
 
-  return parts.map((part, i) => wrapPart(part, i + 1, parts.length, keyword));
+  return parts.map((part, i) => wrapPart(part, i + 1, parts.length, keyword, systemPrompt));
 }
