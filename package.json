@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "start": "node --env-file=.env server.js"
+    "start": "node supervisor.js",
+    "start:direct": "node --env-file=.env server.js"
   },
   "dependencies": {
     "express": "^5.2.1",

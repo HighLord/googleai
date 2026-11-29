@@ -333,6 +333,32 @@
     }
     .code .btn { position: absolute; top: 6px; right: 6px; background: var(--raise); color: var(--ink); padding: 3px 9px; font-size: 12px; }
 
+    .env-group { margin: 0 0 8px; }
+    .env-row {
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); gap: 8px 24px;
+      align-items: start; padding: 14px 0; border-top: 1px solid var(--line);
+    }
+    .env-key { font: 600 13.5px var(--mono); overflow-wrap: anywhere; }
+    .env-desc { margin: 4px 0 0; color: var(--ink-2); font-size: 14px; }
+    .env-default { color: var(--ink-3); }
+    .env-control { display: flex; align-items: center; gap: 6px; }
+    .env-input {
+      flex: 1; min-width: 0; padding: 8px 10px; background: var(--raise); color: var(--ink);
+      border: 1px solid var(--line); border-radius: 8px; font: 13.5px var(--mono);
+    }
+    .env-input:focus { outline: 0; border-color: var(--chat); box-shadow: 0 0 0 3px color-mix(in srgb, var(--chat) 20%, transparent); }
+    .env-input[aria-invalid="true"] { border-color: var(--danger); }
+    .badge {
+      display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; color: var(--ink); background: var(--api-soft); border: 1px solid var(--api);
+    }
+    .notice {
+      display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 0 0 18px; padding: 12px 14px;
+      border-radius: 10px; background: var(--api-soft); border: 1px solid var(--api);
+    }
+    .notice p { margin: 0; flex: 1; min-width: 200px; }
+    .notice[hidden] { display: none; }
+
     .toast {
       position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 60; max-width: min(92vw, 520px);
       background: var(--ink); color: var(--ground); padding: 11px 16px; border-radius: 10px; font-size: 14px;
@@ -359,6 +385,7 @@
       .scrim.open { display: block; position: fixed; inset: 0; z-index: 30; background: rgb(0 0 0 / 0.4); }
       .menu-btn { display: inline-flex; }
       .prompts { grid-template-columns: 1fr; }
+      .env-row { grid-template-columns: 1fr; }
       .page { padding: 20px 16px 0; }
       .savebar { margin: 20px -16px 0; padding: 12px 16px; }
       .topbar { padding: 8px 12px; }
@@ -389,6 +416,7 @@
       <div class="rail-foot">
         <a class="nav-link" href="#chat" data-view="chat">Chat</a>
         <a class="nav-link" href="#settings" data-view="settings">Settings</a>
+        <a class="nav-link" href="#environment" data-view="environment">Environment</a>
         <a class="nav-link" href="#api" data-view="api">API reference</a>
         <button class="status" id="status" type="button" data-state="checking" title="Check the service now">
           <span class="dot" aria-hidden="true"></span>
@@ -501,6 +529,38 @@
         </div>
       </section>
 
+      <!-- ================= environment ================= -->
+      <section class="view" id="view-environment" aria-labelledby="environment-title" hidden>
+        <header class="topbar">
+          <button class="btn ghost menu-btn" type="button" data-menu aria-label="Open menu">Menu</button>
+          <h1 id="environment-title">Environment</h1>
+        </header>
+
+        <div class="page">
+          <div class="page-inner">
+            <h2 class="page-title">Environment variables</h2>
+            <p class="lede">Edit the <code>.env</code> file from here. Changes are written to the file when you save and take effect after the server restarts. Leave a field empty to use its default.</p>
+
+            <div class="banner" id="env-error" role="alert" hidden></div>
+
+            <div class="notice" id="env-restart" hidden>
+              <p id="env-restart-text"></p>
+              <button class="btn primary" id="env-restart-btn" type="button">Restart server</button>
+            </div>
+
+            <div id="env-groups"></div>
+          </div>
+
+          <div class="savebar">
+            <div class="savebar-inner">
+              <span class="state" id="env-state" role="status"></span>
+              <button class="btn ghost" id="env-discard" type="button">Discard changes</button>
+              <button class="btn primary" id="env-save" type="button">Save to .env</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- ================= api reference ================= -->
       <section class="view" id="view-api" aria-labelledby="api-title" hidden>
         <header class="topbar">
@@ -554,9 +614,14 @@
         return node;
       };
 
-      const VIEWS = ['chat', 'settings', 'api'];
-      const VIEW_TITLES = { chat: 'Chat', settings: 'Settings', api: 'API reference' };
+      const VIEWS = ['chat', 'settings', 'environment', 'api'];
+      const VIEW_TITLES = { chat: 'Chat', settings: 'Settings', environment: 'Environment', api: 'API reference' };
       const DEFAULT_MAX_PROMPT = 8000;
+      const RESTART_POLL_MS = 1000;
+      const RESTART_TIMEOUT_MS = 60000;
+      // Until this long has passed, a health reply may still come from the old process.
+      const RESTART_STALE_GRACE_MS = 15000;
+      const MAX_LISTED_RESTART_KEYS = 6;
 
       const state = {
         view: 'chat',
@@ -566,8 +631,16 @@
         settings: null,
         settingsError: '',
         saving: false,
-        health: null
+        health: null,
+        env: null,
+        envError: '',
+        envSaving: false,
+        envRestarting: false
       };
+
+      // key -> { variable, control } for the inputs currently on the Environment page.
+      const envControls = new Map();
+      const envRemovedSecrets = new Set();
 
       const refs = {
         rail: $('#rail'),
@@ -595,6 +668,14 @@
         save: $('#save'),
         discard: $('#discard'),
         settingsError: $('#settings-error'),
+        envGroups: $('#env-groups'),
+        envError: $('#env-error'),
+        envState: $('#env-state'),
+        envSave: $('#env-save'),
+        envDiscard: $('#env-discard'),
+        envRestart: $('#env-restart'),
+        envRestartText: $('#env-restart-text'),
+        envRestartBtn: $('#env-restart-btn'),
         toast: $('#toast'),
         announce: $('#announce')
       };
@@ -693,6 +774,8 @@
           renderChat();
           refs.input.focus({ preventScroll: true });
         }
+
+        if (view === 'environment') loadEnv();
       }
 
       function go(view) {
@@ -1155,6 +1238,295 @@
         }
       }
 
+      /* ---------- environment ---------- */
+
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      function envChanges() {
+        const changes = {};
+
+        for (const [key, { variable, control }] of envControls) {
+          if (variable.secret) {
+            // Secrets are write-only: typing replaces, Remove clears, untouched keeps.
+            if (control.value !== '') changes[key] = control.value;
+            else if (envRemovedSecrets.has(key)) changes[key] = null;
+            continue;
+          }
+
+          const next = control.value.trim();
+
+          if (next !== variable.value) changes[key] = next === '' ? null : next;
+        }
+
+        return changes;
+      }
+
+      const isEnvDirty = () => Object.keys(envChanges()).length > 0;
+
+      function envProblem(variable, value) {
+        if (variable.type === 'int' && value !== '' && !/^\d+$/.test(value)) return 'must be a whole number';
+        return '';
+      }
+
+      function envRow(variable) {
+        const id = `env-${variable.key}`;
+        let control;
+
+        if (variable.type === 'bool') {
+          const options = [['', `Default (${variable.default})`], ['true', 'true'], ['false', 'false']];
+
+          // A value written by hand in another case (FALSE) must stay selectable.
+          if (variable.value && !['true', 'false'].includes(variable.value)) options.push([variable.value, variable.value]);
+
+          control = el('select', { id, class: 'env-input' },
+            options.map(([value, label]) => el('option', { value }, label)));
+          control.value = variable.value;
+        } else {
+          let placeholder = variable.default ? `Default: ${variable.default}` : 'Not set';
+
+          if (variable.secret) placeholder = variable.isSet ? 'Saved. Type to replace.' : 'Not set';
+
+          control = el('input', {
+            id,
+            class: 'env-input',
+            type: variable.secret ? 'password' : 'text',
+            autocomplete: variable.secret ? 'new-password' : 'off',
+            spellcheck: 'false',
+            inputmode: variable.type === 'int' ? 'numeric' : null,
+            placeholder
+          });
+          control.value = variable.value;
+        }
+
+        const reset = el('button', {
+          class: 'btn quiet',
+          type: 'button',
+          onclick: () => {
+            if (variable.secret) {
+              control.value = '';
+              envRemovedSecrets.add(variable.key);
+              control.placeholder = 'Will be removed when you save';
+            } else {
+              control.value = '';
+            }
+
+            updateEnvUi();
+          }
+        }, variable.secret ? 'Remove' : 'Use default');
+
+        control.addEventListener('input', () => {
+          envRemovedSecrets.delete(variable.key);
+          updateEnvUi();
+        });
+        control.addEventListener('change', updateEnvUi);
+        envControls.set(variable.key, { variable, control });
+
+        return el('div', { class: 'env-row' },
+          el('div', { class: 'env-meta' },
+            el('label', { class: 'env-key', for: id }, variable.key),
+            variable.restartRequired ? el('span', { class: 'badge' }, 'Restart to apply') : null,
+            el('p', { class: 'env-desc' },
+              variable.description,
+              variable.default ? el('span', { class: 'env-default' }, ` Default: ${variable.default}`) : null)),
+          el('div', { class: 'env-control' }, control, reset));
+      }
+
+      function renderEnv() {
+        envControls.clear();
+        envRemovedSecrets.clear();
+        refs.envGroups.replaceChildren();
+
+        const groups = [];
+
+        for (const variable of state.env?.variables ?? []) {
+          let group = groups.find((item) => item.name === variable.group);
+
+          if (!group) {
+            group = { name: variable.group, items: [] };
+            groups.push(group);
+          }
+
+          group.items.push(variable);
+        }
+
+        refs.envGroups.append(...groups.map((group) =>
+          el('section', { class: 'env-group' },
+            el('h3', { class: 'group-title' }, group.name),
+            group.items.map(envRow))));
+
+        updateEnvUi();
+      }
+
+      function updateEnvUi() {
+        const loaded = Boolean(state.env);
+        const changes = envChanges();
+        const count = Object.keys(changes).length;
+        let invalid = '';
+
+        for (const [key, { variable, control }] of envControls) {
+          const problem = key in changes && changes[key] !== null ? envProblem(variable, changes[key]) : '';
+
+          control.setAttribute('aria-invalid', problem ? 'true' : 'false');
+          if (problem && !invalid) invalid = `${key} ${problem}.`;
+        }
+
+        const busy = state.envSaving || state.envRestarting;
+
+        refs.envSave.disabled = !loaded || count === 0 || Boolean(invalid) || busy;
+        refs.envDiscard.disabled = count === 0 || busy;
+
+        const stateEl = refs.envState;
+        stateEl.className = 'state';
+
+        if (state.envSaving) {
+          stateEl.textContent = 'Saving…';
+        } else if (invalid) {
+          stateEl.textContent = invalid;
+          stateEl.classList.add('bad');
+        } else if (count > 0) {
+          stateEl.textContent = `${count} unsaved change${count === 1 ? '' : 's'}`;
+          stateEl.classList.add('dirty');
+        } else if (loaded) {
+          stateEl.textContent = state.env.fileExists
+            ? `Editing ${state.env.file}`
+            : `${state.env.file} does not exist yet. Saving will create it.`;
+        } else {
+          stateEl.textContent = '';
+        }
+
+        refs.envError.hidden = !state.envError;
+        refs.envError.textContent = state.envError;
+
+        const pending = (state.env?.variables ?? []).filter((variable) => variable.restartRequired);
+        const canRestart = Boolean(state.env?.canRestart);
+
+        refs.envRestart.hidden = pending.length === 0 && !state.envRestarting;
+
+        if (!refs.envRestart.hidden) {
+          const names = pending.slice(0, MAX_LISTED_RESTART_KEYS).map((variable) => variable.key).join(', ');
+          const more = pending.length > MAX_LISTED_RESTART_KEYS ? ` and ${pending.length - MAX_LISTED_RESTART_KEYS} more` : '';
+
+          refs.envRestartText.textContent = state.envRestarting
+            ? 'Restarting the server…'
+            : `${pending.length} saved change${pending.length === 1 ? ' is' : 's are'} not running yet: ${names}${more}. ` +
+              (canRestart ? 'Restart the server to apply them.' : 'Stop the server (Ctrl+C) and run npm start again to apply them.');
+        }
+
+        refs.envRestartBtn.hidden = !canRestart;
+        refs.envRestartBtn.disabled = busy || pending.length === 0;
+      }
+
+      async function loadEnv({ force = false } = {}) {
+        // Do not throw away what is being typed just because the page was opened again.
+        if (!force && isEnvDirty()) return;
+
+        try {
+          state.env = await api('/env');
+          state.envError = '';
+        } catch (error) {
+          state.env = null;
+          state.envError = error.message.startsWith('HTTP 404')
+            ? "Couldn't load the environment. The running server doesn't have the /env routes yet, so restart it."
+            : `Couldn't load the environment: ${error.message}`;
+        }
+
+        renderEnv();
+      }
+
+      async function saveEnv() {
+        if (refs.envSave.disabled) return;
+
+        const changes = envChanges();
+
+        state.envSaving = true;
+        state.envError = '';
+        updateEnvUi();
+
+        try {
+          state.env = await api('/env', { method: 'PUT', body: { values: changes } });
+          renderEnv();
+
+          const pending = state.env.variables.some((variable) => variable.restartRequired);
+          toast(pending ? 'Saved to .env. Restart the server to apply.' : 'Saved to .env.');
+        } catch (error) {
+          state.envError = `Couldn't save: ${error.message}`;
+        } finally {
+          state.envSaving = false;
+          updateEnvUi();
+        }
+      }
+
+      async function waitForServer(previousStartedAt) {
+        const startedAt = Date.now();
+        let sawDown = false;
+
+        await sleep(RESTART_POLL_MS);
+
+        while (Date.now() - startedAt < RESTART_TIMEOUT_MS) {
+          try {
+            const health = await api('/health');
+            const isNewProcess = Boolean(previousStartedAt) && health?.startedAt !== previousStartedAt;
+
+            // The old process can still answer for a moment, so a reply only counts once it
+            // comes from a new process, or the server was seen going down, or time has passed.
+            if (isNewProcess || sawDown || Date.now() - startedAt > RESTART_STALE_GRACE_MS) return true;
+          } catch (_) {
+            sawDown = true;
+          }
+
+          await sleep(RESTART_POLL_MS);
+        }
+
+        return false;
+      }
+
+      async function restartServer() {
+        if (state.envRestarting) return;
+
+        const open = state.chats.length;
+        const warning = open > 0
+          ? `Restarting closes the browser, including ${open} open chat${open === 1 ? '' : 's'}, and fails any request in progress.`
+          : 'Restarting closes the browser and fails any request in progress.';
+
+        if (!window.confirm(`${warning}\n\nRestart the server now?`)) return;
+
+        const previousStartedAt = state.health?.startedAt;
+
+        state.envRestarting = true;
+        state.envError = '';
+        updateEnvUi();
+
+        try {
+          await api('/env/restart', { method: 'POST' });
+        } catch (error) {
+          state.envRestarting = false;
+          state.envError = `Couldn't restart: ${error.message}`;
+          updateEnvUi();
+          return;
+        }
+
+        toast('Restarting the server…', '', 8000);
+
+        const back = await waitForServer(previousStartedAt);
+
+        state.envRestarting = false;
+
+        if (!back) {
+          state.envError = 'The server did not come back within a minute. Check the terminal. If you changed PORT, open the new address.';
+          updateEnvUi();
+          return;
+        }
+
+        // Every browser tab died with the old process, so the chat list is stale.
+        state.chats = [];
+        state.activeId = null;
+        renderAll();
+
+        await checkHealth();
+        await loadEnv({ force: true });
+        toast('Server restarted');
+      }
+
       /* ---------- api reference ---------- */
 
       const GROUPS = [
@@ -1213,6 +1585,21 @@
     api: { systemPrompt: 'Reply in one paragraph.', mode: 'always' }
   })
 }).then(r => r.json())` },
+            { method: 'GET', path: '/env',
+              desc: 'Lists the editable .env variables with the saved value and whether the running server already uses it. Secrets are never returned. Only reachable from the machine running the server.',
+              code: "fetch('/env').then(r => r.json())" },
+            { method: 'PUT', path: '/env',
+              desc: 'Writes variables to the .env file. A null or empty value removes the variable, so its default applies. Changes take effect after a restart.',
+              code: `fetch('/env', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    values: { HEADLESS: 'false', MAX_QUEUE_LENGTH: null }
+  })
+}).then(r => r.json())` },
+            { method: 'POST', path: '/env/restart',
+              desc: 'Restarts the server so saved changes apply. Only works when it was started with npm start.',
+              code: "fetch('/env/restart', { method: 'POST' }).then(r => r.json())" },
             { method: 'GET', path: '/health', desc: 'Returns service status and the browser configuration.',
               code: "fetch('/health').then(r => r.json())" }
           ]
@@ -1284,6 +1671,9 @@
       $('#clear-api').addEventListener('click', () => { refs.setApi.value = ''; updateSettingsUi(); refs.setApi.focus(); });
       refs.save.addEventListener('click', saveSettings);
       refs.discard.addEventListener('click', fillSettingsForm);
+      refs.envSave.addEventListener('click', saveEnv);
+      refs.envDiscard.addEventListener('click', renderEnv);
+      refs.envRestartBtn.addEventListener('click', restartServer);
 
       document.addEventListener('keydown', (event) => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && state.view === 'settings') {
@@ -1291,11 +1681,16 @@
           saveSettings();
         }
 
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && state.view === 'environment') {
+          event.preventDefault();
+          saveEnv();
+        }
+
         if (event.key === 'Escape') setRail(false);
       });
 
       window.addEventListener('beforeunload', (event) => {
-        if (isDirty()) {
+        if (isDirty() || isEnvDirty()) {
           event.preventDefault();
           event.returnValue = '';
         }

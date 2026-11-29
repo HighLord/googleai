@@ -20,12 +20,12 @@ const DEFAULT_USER_DATA_DIR = path.resolve('data', 'sessions', 'google-profile')
 const MIN_TRUNCATED_PREFIX_LENGTH = 20;
 // Headless browsers cannot be solved by hand, so refuse new requests for a while
 // instead of hammering Google while a CAPTCHA is outstanding.
-const CAPTCHA_COOLDOWN_MS = 80000;
+const CAPTCHA_COOLDOWN_MS = 60000;
 const CAPTCHA_PATH_PREFIX = '/sorry/';
 const CAPTCHA_MESSAGE =
 	'Google is asking for a CAPTCHA. Run with HEADLESS=false, solve it in the browser window, then retry.';
 
-const COMPLETION_TIMEOUT_MS = 100000;
+const COMPLETION_TIMEOUT_MS = 90000;
 const COMPLETION_POLL_INTERVAL_MS = 300;
 // Text must stop changing this long once Google announces the answer is ready.
 // Google can announce "ready" before trailing content (code blocks, lists) has
@@ -50,6 +50,17 @@ const CHUNK_MAX_CHARS = readMsEnv('CHUNK_MAX_CHARS', 0);
 const FALLBACK_STABLE_MS = readMsEnv('FALLBACK_STABLE_MS', 8000);
 // How many times a request is retried in a fresh tab after Google says the session timed out.
 const SESSION_EXPIRED_RETRIES = readMsEnv('SESSION_EXPIRED_RETRIES', 1);
+// When Google shows its usage-limit notice, closing the whole browser and starting it
+// again normally clears it. This is how many times one request may do that before the
+// pause is kept. 0 turns it off.
+const LIMIT_BROWSER_RESETS = readMsEnv('LIMIT_BROWSER_RESETS', 1);
+// A CAPTCHA in a visible browser is waited for this long, then the interrupted message
+// is sent again in the same tab. After CAPTCHA_RESEND_ATTEMPTS the request gives up.
+const CAPTCHA_SOLVE_TIMEOUT_MS = readMsEnv('CAPTCHA_SOLVE_TIMEOUT_MS', 300000);
+const CAPTCHA_RESEND_ATTEMPTS = readMsEnv('CAPTCHA_RESEND_ATTEMPTS', 3);
+const CAPTCHA_POLL_INTERVAL_MS = 1000;
+// A request cut short because another request restarted the browser is retried this often.
+const INTERRUPTED_RETRIES = 1;
 // Set DEBUG_ANSWER=true to log how much of each answer is dropped by cleanup.
 const DEBUG_ANSWER = String(process.env.DEBUG_ANSWER ?? '').toLowerCase() === 'true';
 
@@ -218,6 +229,11 @@ export class AiModeClient {
 
 		// Set while Google's usage limit is active: the UsageLimitError that started it.
 		this.limitState = null;
+
+		// Counts browser launches, so a request can tell that its browser was replaced.
+		this.generation = 0;
+		// Set while the browser is being closed and started again.
+		this.restartPromise = null;
 	}
 
 	async init() {
@@ -282,6 +298,34 @@ export class AiModeClient {
 		}
 	}
 
+	/**
+	 * Closes the whole browser (every tab) and starts a fresh one on the same profile.
+	 * Callers that arrive while a restart is running share it instead of starting another.
+	 */
+	async restartBrowser(reason) {
+		if (this.restartPromise) {
+			return this.restartPromise;
+		}
+
+		this.restartPromise = (async () => {
+			console.log(`[${nowIso()}] [BROWSER] Restarting the browser: ${reason}`);
+
+			this.chats.clear();
+			this.captchaState = null;
+
+			await this.close();
+			await this.init();
+
+			this.generation += 1;
+
+			console.log(`[${nowIso()}] [BROWSER] Browser restarted.`);
+		})().finally(() => {
+			this.restartPromise = null;
+		});
+
+		return this.restartPromise;
+	}
+
 	async closeChat(chatId) {
 		const chat = this.getChat(chatId);
 
@@ -313,6 +357,10 @@ export class AiModeClient {
 	}
 
 	async newChat() {
+		if (this.restartPromise) {
+			await this.restartPromise;
+		}
+
 		this.assertNotLimited();
 
 		let page;
@@ -803,15 +851,56 @@ export class AiModeClient {
 		this.assertNotLimited();
 
 		return this.limiter.run(async () => {
+			let limitResets = 0;
+			let interruptedRetries = 0;
+
 			for (let attempt = 0; ; attempt++) {
+				const generation = this.generation;
+
 				try {
 					return await this.askOnce(prompt);
 				} catch (error) {
+					// The usage limit normally clears once the browser is closed and started again,
+					// so cancel the pause and retry on a fresh browser. The pause only stays if
+					// the notice comes back after the allowed resets.
+					if (error instanceof UsageLimitError && limitResets < LIMIT_BROWSER_RESETS) {
+						limitResets += 1;
+
+						console.error(
+							`[${nowIso()}] [LIMIT] Usage limit notice. Closing the browser and starting it again ` +
+							`(reset ${limitResets} of ${LIMIT_BROWSER_RESETS}) instead of pausing.`
+						);
+
+						this.clearLimit();
+
+						// If another request already replaced the browser, there is nothing left to restart.
+						if (this.generation === generation) {
+							await this.restartBrowser('Google usage limit');
+						} else if (this.restartPromise) {
+							await this.restartPromise;
+						}
+
+						continue;
+					}
+
 					// "Your session timed out. Refreshing the page should fix that." A new
 					// tab is a fresh page load, so try once more before reporting it.
 					if (error instanceof SessionExpiredError && attempt < SESSION_EXPIRED_RETRIES) {
 						console.error(`[${nowIso()}] [SESSION] Session timed out, retrying in a fresh tab (attempt ${attempt + 1}).`);
 						await new Promise((resolve) => setTimeout(resolve, 2000));
+						continue;
+					}
+
+					// This request's browser was closed by a restart another request started.
+					if (this.generation !== generation && interruptedRetries < INTERRUPTED_RETRIES) {
+						interruptedRetries += 1;
+
+						console.error(`[${nowIso()}] [BROWSER] The browser was restarted during this request, retrying it.`);
+
+						if (this.restartPromise) {
+							await this.restartPromise;
+						}
+
 						continue;
 					}
 
@@ -852,10 +941,29 @@ export class AiModeClient {
 				);
 			}
 
-			for (const [index, message] of messages.entries()) {
+			let index = 0;
+			let captchaResends = 0;
+
+			while (index < messages.length) {
 				const sentAt = Date.now();
 
-				({ lastMessage } = await this.sendMessage(chatId, message));
+				try {
+					({ lastMessage } = await this.sendMessage(chatId, messages[index]));
+				} catch (error) {
+					// A CAPTCHA in a visible browser is solved by hand, then the interrupted part
+					// goes out again in this same chat instead of starting over in a new one.
+					const resumeIndex = await this.recoverFromCaptcha(error, chatId, index, messages.length, captchaResends);
+
+					if (resumeIndex === null) {
+						throw error;
+					}
+
+					captchaResends += 1;
+					index = resumeIndex;
+					continue;
+				}
+
+				captchaResends = 0;
 
 				// Safeguard in case the notice slipped past the completion wait. This also
 				// stops the remaining chunks from being sent.
@@ -877,6 +985,8 @@ export class AiModeClient {
 						await new Promise((resolve) => setTimeout(resolve, wait));
 					}
 				}
+
+				index += 1;
 			}
 
 			return lastMessage;
@@ -893,6 +1003,71 @@ export class AiModeClient {
 				await this.discardChat(chatId);
 			}
 		}
+	}
+
+	/** Resolves true once the tab has left the CAPTCHA page, false if it was closed or time ran out. */
+	async waitForCaptchaSolved(page) {
+		const deadline = Date.now() + CAPTCHA_SOLVE_TIMEOUT_MS;
+
+		while (Date.now() < deadline) {
+			if (page.isClosed()) {
+				return false;
+			}
+
+			if (!this.isCaptchaPage(page)) {
+				return true;
+			}
+
+			await new Promise((resolve) => setTimeout(resolve, CAPTCHA_POLL_INTERVAL_MS));
+		}
+
+		return false;
+	}
+
+	/**
+	 * Called when sending part `index` failed. For a CAPTCHA in a visible browser it waits
+	 * for the CAPTCHA to be solved in the chat's own tab and returns the index to continue
+	 * from: the same part, or 0 if the page no longer shows the earlier parts (the CAPTCHA
+	 * redirect started a blank conversation). Returns null when the error is not
+	 * recoverable, so the caller rethrows it.
+	 */
+	async recoverFromCaptcha(error, chatId, index, total, resends) {
+		if (!(error instanceof CaptchaRequiredError) || this.headless || resends >= CAPTCHA_RESEND_ATTEMPTS) {
+			return null;
+		}
+
+		const chat = this.chats.get(chatId);
+
+		if (!chat) {
+			return null;
+		}
+
+		const { page } = chat;
+
+		console.error(
+			`[${nowIso()}] [CAPTCHA] Solve it in the browser window. Part ${index + 1}/${total} will be sent again ` +
+			`in this same chat (waiting up to ${Math.round(CAPTCHA_SOLVE_TIMEOUT_MS / 1000)}s).`
+		);
+
+		if (!(await this.waitForCaptchaSolved(page))) {
+			console.error(`[${nowIso()}] [CAPTCHA] Not solved in time (or the tab was closed). Giving up on this request.`);
+			return null;
+		}
+
+		this.captchaState = null;
+
+		await page.waitForLoadState('domcontentloaded').catch(() => {});
+		await this.acceptCookiesIfPresent(page);
+
+		const turnsShown = await page.locator(SELECTORS.conversationBlocks).count();
+		const resumeIndex = turnsShown >= index ? index : 0;
+
+		console.log(
+			`[${nowIso()}] [CAPTCHA] Solved. Page shows ${turnsShown} earlier turn(s), resuming at part ` +
+			`${resumeIndex + 1}/${total}${resumeIndex === 0 && index > 0 ? ' (earlier parts are sent again, the page lost them)' : ''}.`
+		);
+
+		return resumeIndex;
 	}
 
 	async discardChat(chatId) {

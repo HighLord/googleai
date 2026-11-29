@@ -5,12 +5,16 @@ import { createOpenAiRouter, sendUsageLimitError, sendSessionExpiredError } from
 import { UsageLimitError, SessionExpiredError } from './aimodeClient.js';
 import { SettingsStore, SettingsValidationError, MAX_PROMPT_LENGTH } from './settingsStore.js';
 import { composeChatMessage } from './systemPrompt.js';
+import { EnvStore, EnvValidationError, RESTART_EXIT_CODE } from './envStore.js';
 
 function readNonNegativeIntEnv(name, fallback) {
   const value = Number(process.env[name] ?? fallback);
 
   return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
+
+// Lets the web UI tell a restarted server from the one that was already running.
+const STARTED_AT = new Date().toISOString();
 
 const app = express();
 
@@ -36,6 +40,49 @@ await client.init();
 
 const settings = new SettingsStore(process.env.SETTINGS_FILE || path.resolve('data', 'settings.json'));
 await settings.load();
+
+const envStore = new EnvStore(path.resolve('.env'));
+
+// Only supervisor.js sets this, and only it can start the server again after an exit.
+const CAN_RESTART = process.env.SUPERVISED === '1';
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const ALLOW_REMOTE_ENV_EDIT = String(process.env.ENV_EDIT_ALLOW_REMOTE ?? '').toLowerCase() === 'true';
+
+// The .env file holds secrets and decides how the server runs, so unlike the
+// other routes it is limited to this machine unless ENV_EDIT_ALLOW_REMOTE=true.
+// The Origin check stops another website from driving it through the browser.
+function requireEnvEditAccess(req, res, next) {
+  const origin = req.get('origin');
+
+  if (origin) {
+    let originHost = null;
+
+    try {
+      originHost = new URL(origin).host;
+    } catch {
+      // A malformed Origin is treated as a mismatch below.
+    }
+
+    if (originHost !== req.get('host')) {
+      return res.status(403).json({
+        error: 'Cross-origin requests to /env are not allowed'
+      });
+    }
+  }
+
+  if (ALLOW_REMOTE_ENV_EDIT || LOOPBACK_ADDRESSES.has(req.socket.remoteAddress)) {
+    return next();
+  }
+
+  return res.status(403).json({
+    error: 'The environment can only be edited from the machine running the server. ' +
+      'Set ENV_EDIT_ALLOW_REMOTE=true in the environment to allow other machines.'
+  });
+}
+
+async function envResponse() {
+  return { ...(await envStore.read()), canRestart: CAN_RESTART };
+}
 
 // Per-chat bookkeeping for the system prompt. A chat gets the prompt that was
 // saved when its first message was sent; later edits only affect new chats.
@@ -120,6 +167,24 @@ const apiSpec = {
         chat: '{ systemPrompt: string } (optional)',
         api: '{ systemPrompt: string, mode: "always" | "if_missing" } (optional)'
       }
+    },
+    {
+      method: 'GET',
+      path: '/env',
+      description: 'Returns the editable .env variables, what is saved and what the running server uses. Local machine only. Secrets are never returned.'
+    },
+    {
+      method: 'PUT',
+      path: '/env',
+      description: 'Writes variables to the .env file. A null or empty value removes the variable. Changes apply after a restart.',
+      body: {
+        values: '{ KEY: string | null }'
+      }
+    },
+    {
+      method: 'POST',
+      path: '/env/restart',
+      description: 'Restarts the server so saved .env changes apply. Only works when started with npm start.'
     }
   ]
 };
@@ -139,6 +204,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     timestamp: new Date().toISOString(),
+    startedAt: STARTED_AT,
     browserLocale: process.env.BROWSER_LOCALE || 'it-IT',
     browserTimezone: process.env.BROWSER_TIMEZONE || 'Europe/Rome',
     headless: process.env.HEADLESS !== 'false',
@@ -168,6 +234,57 @@ app.put('/settings', async (req, res) => {
       error: 'Could not save settings'
     });
   }
+});
+
+app.use('/env', requireEnvEditAccess);
+
+app.get('/env', async (_req, res) => {
+  try {
+    res.json(await envResponse());
+  } catch (error) {
+    console.error(`[${new Date().toISOString()}] [ENV] ${error.stack || error.message}`);
+
+    res.status(500).json({
+      error: 'Could not read the .env file'
+    });
+  }
+});
+
+app.put('/env', async (req, res) => {
+  try {
+    await envStore.update(req.body?.values);
+
+    res.json(await envResponse());
+  } catch (error) {
+    if (error instanceof EnvValidationError) {
+      return res.status(400).json({
+        error: error.message
+      });
+    }
+
+    console.error(`[${new Date().toISOString()}] [ENV] ${error.stack || error.message}`);
+
+    res.status(500).json({
+      error: 'Could not save the .env file'
+    });
+  }
+});
+
+app.post('/env/restart', (_req, res) => {
+  if (!CAN_RESTART) {
+    return res.status(409).json({
+      error: 'Restart is only available when the server was started with "npm start". Stop it and start it again by hand.'
+    });
+  }
+
+  res.status(202).json({
+    restarting: true
+  });
+
+  // Wait until the reply has gone out, otherwise the page would see a dropped connection.
+  res.once('finish', () => {
+    shutdown(RESTART_EXIT_CODE);
+  });
 });
 
 app.post('/chat/new', async (_req, res) => {
@@ -296,7 +413,15 @@ app.listen(port, host, () => {
   console.log(`Google AI Mode API Wrapper listening on ${host}:${port}`);
 });
 
-async function shutdown() {
+let shuttingDown = false;
+
+async function shutdown(exitCode = 0) {
+  if (shuttingDown) {
+    return;
+  }
+
+  shuttingDown = true;
+
   console.log('Shutting down Google AI Mode API Wrapper...');
 
   try {
@@ -305,8 +430,9 @@ async function shutdown() {
     console.error('Error during browser shutdown:', error);
   }
 
-  process.exit(0);
+  process.exit(exitCode);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// Wrapped so the signal name Node passes in is not mistaken for an exit code.
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
