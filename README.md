@@ -337,7 +337,10 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | `HEADLESS` | `true` | Run Chromium without a window. Write it in lowercase: only exactly `false` turns it off |
 | `INCOGNITO` | `false` | Throwaway profile, no saved login |
 | `KEEP_BROWSER_ON_LIMIT` | `true` | On the usage-limit notice, don't restart the browser or close the tab |
-| `DELETE_NID_COOKIE` | `false` | Delete Google's `NID` cookie before every send (chat, API, each chunk) |
+| `REFRESH_ON_SESSION_TIMEOUT` | `true` | API requests only: if the first message of a new chat gets "session timed out", reload the same tab, wait for the page to re-send it, then continue with the next chunk |
+| `SESSION_REFRESH_ATTEMPTS` | `2` | Refreshes allowed per send |
+| `SESSION_AUTOSEND_WAIT_MS` | `15000` | After a refresh, wait this long for the page to re-send before sending it again |
+| `DELETE_NID_COOKIE` | `false` | API requests only: delete Google's `NID` cookie once per new chat, before its first message |
 | `AIMODE_URL` | `https://www.google.com/aimode` | Page opened for each chat |
 | `BROWSER_LOCALE` | `it-IT` | Browser language |
 | `BROWSER_TIMEZONE` | `Europe/Rome` | Browser time zone |

@@ -65,6 +65,13 @@ const CHUNK_MAX_CHARS = readMsEnv('CHUNK_MAX_CHARS', 0);
 const FALLBACK_STABLE_MS = readMsEnv('FALLBACK_STABLE_MS', 12000);
 // How many times a request is retried in a fresh tab after Google says the session timed out.
 const SESSION_EXPIRED_RETRIES = readMsEnv('SESSION_EXPIRED_RETRIES', 1);
+// REFRESH_ON_SESSION_TIMEOUT=true (default): on "Your session timed out", reload the same tab and wait
+// for the page to send the prompt again by itself instead of opening a new tab and resending.
+const isRefreshOnSessionTimeout = () => String(process.env.REFRESH_ON_SESSION_TIMEOUT ?? 'true').trim().toLowerCase() !== 'false';
+// How many times one send may be recovered by refreshing the tab.
+const SESSION_REFRESH_ATTEMPTS = readMsEnv('SESSION_REFRESH_ATTEMPTS', 2);
+// After a refresh, how long to wait for the page to send the prompt by itself before sending it again.
+const SESSION_AUTOSEND_WAIT_MS = readMsEnv('SESSION_AUTOSEND_WAIT_MS', 15000);
 // When Google shows its usage-limit notice, closing the whole browser and starting it
 // again normally clears it. This is how many times one request may do that before the
 // pause is kept. 0 turns it off.
@@ -82,7 +89,7 @@ const CAPTCHA_POLL_INTERVAL_MS = 1000;
 const INTERRUPTED_RETRIES = 1;
 // Set DEBUG_ANSWER=true to log how much of each answer is dropped by cleanup.
 const DEBUG_ANSWER = String(process.env.DEBUG_ANSWER ?? '').toLowerCase() === 'true';
-// Set DELETE_NID_COOKIE=true to delete Google's "NID" cookie before every tab opens and every send.
+// Set DELETE_NID_COOKIE=true to delete Google's "NID" cookie once per new API chat, before its first send.
 // KEEP_BROWSER_ON_LIMIT=true (default): when Google shows the usage-limit notice, do not restart
 // the browser and do not close the tab that hit it.
 const isKeepOnLimit = () => String(process.env.KEEP_BROWSER_ON_LIMIT ?? 'true').trim().toLowerCase() !== 'false';
@@ -740,7 +747,7 @@ export class AiModeClient {
 
 	/**
 	 * Deletes the "NID" cookie (every domain/path it exists on) when DELETE_NID_COOKIE=true.
-	 * Called before a new tab opens and before every message send. Always logs what it did
+	 * Called once per new API chat, right before its first send. Always logs what it did
 	 * (never cookie values), so a missing log line means this code did not run at all.
 	 */
 	async deleteNidCookie(reason = '') {
@@ -807,9 +814,6 @@ export class AiModeClient {
 		}
 
 		this.assertNotLimited();
-
-		// Before the tab exists, so its first page load goes out without the old NID.
-		await this.deleteNidCookie('before new tab');
 
 		let page;
 
@@ -895,102 +899,185 @@ export class AiModeClient {
 		}
 	}
 
-	async sendMessage(chatId, message) {
+	/** Types the message into the prompt box and clicks send. Returns how many blocks the page had before. */
+	async submitMessage(page, message) {
+		const textarea = page
+			.locator(SELECTORS.promptTextarea)
+			.filter({ visible: true })
+			.last();
+
+		await textarea.waitFor({
+			state: 'visible',
+			timeout: UI_WAIT_TIMEOUT_MS
+		});
+
+		await textarea.click();
+
+		await textarea.fill(message);
+
+		await page.evaluate((text) => {
+			const textarea = [...document.querySelectorAll('textarea.ITIRGe')]
+				.find((el) => {
+					const rect = el.getBoundingClientRect();
+					const style = window.getComputedStyle(el);
+
+					return (
+						rect.width > 0 &&
+						rect.height > 0 &&
+						style.visibility !== 'hidden' &&
+						style.display !== 'none'
+					);
+				});
+
+			if (!textarea) {
+				throw new Error('Textarea visibile textarea.ITIRGe non trovata');
+			}
+
+			textarea.focus();
+
+			const valueDescriptor = Object.getOwnPropertyDescriptor(
+				window.HTMLTextAreaElement.prototype,
+				'value'
+			);
+
+			const nativeSetter = valueDescriptor?.set;
+
+			if (nativeSetter) {
+				nativeSetter.call(textarea, text);
+			} else {
+				textarea.value = text;
+			}
+
+			textarea.dispatchEvent(new Event('input', {
+				bubbles: true,
+				cancelable: true
+			}));
+
+			const lastChar = text.slice(-1) || ' ';
+			const keyCode = lastChar.toUpperCase().charCodeAt(0);
+
+			textarea.dispatchEvent(new KeyboardEvent('keydown', {
+				key: lastChar,
+				code: `Key${lastChar.toUpperCase()}`,
+				keyCode,
+				which: keyCode,
+				bubbles: true,
+				cancelable: true
+			}));
+
+			textarea.dispatchEvent(new KeyboardEvent('keyup', {
+				key: lastChar,
+				bubbles: true
+			}));
+		}, message);
+
+		const sendButton = page
+			.locator(SELECTORS.sendButton)
+			.filter({ visible: true })
+			.last();
+
+		await sendButton.waitFor({
+			state: 'visible',
+			timeout: UI_WAIT_TIMEOUT_MS
+		});
+
+		// A repeated prompt must not match the previous turn's finished answer.
+		const blocksBeforeSend = await page.locator(SELECTORS.conversationBlocks).count();
+
+		await sendButton.click();
+
+		return blocksBeforeSend;
+	}
+
+	/**
+	 * Google answered "Your session timed out". Reloads this same tab (the NID is not deleted first)
+	 * and waits for the page to send the prompt again by itself. If it does not, the prompt is sent
+	 * again here. Returns the block index to wait from.
+	 */
+	async refreshAfterSessionTimeout(page, message, attempt) {
+		console.log(
+			`[${nowIso()}] [SESSION] Session timed out. Refreshing the tab (refresh ${attempt} of ${SESSION_REFRESH_ATTEMPTS}) ` +
+			'and waiting for the page to send the prompt by itself.'
+		);
+
+		await page.reload({
+			waitUntil: 'domcontentloaded',
+			timeout: PAGE_LOAD_TIMEOUT_MS
+		});
+
+		await this.acceptCookiesIfPresent(page);
+
+		const deadline = Date.now() + SESSION_AUTOSEND_WAIT_MS;
+
+		while (Date.now() < deadline) {
+			if (this.isCaptchaPage(page)) {
+				throw this.raiseCaptcha(page);
+			}
+
+			const snapshot = await page.evaluate(captureCompletionSnapshot, {
+				selectors: SELECTORS,
+				expectedUserText: message,
+				readyAnnouncementText: READY_ANNOUNCEMENT_TEXT,
+				minBlockIndex: 0,
+				minPrefixLength: MIN_TRUNCATED_PREFIX_LENGTH,
+				rejectionPattern: TOO_LONG_PATTERN
+			});
+
+			if (snapshot.matched) {
+				console.log(`[${nowIso()}] [SESSION] The page sent the prompt again by itself, waiting for the reply.`);
+				// The page was rebuilt, so every block on it belongs to this prompt.
+				return 0;
+			}
+
+			await page.waitForTimeout(COMPLETION_POLL_INTERVAL_MS);
+		}
+
+		console.log(
+			`[${nowIso()}] [SESSION] The page did not send the prompt again within ${SESSION_AUTOSEND_WAIT_MS}ms. Sending it here.`
+		);
+
+		return this.submitMessage(page, message);
+	}
+
+	/**
+	 * firstOfApiChat: true only for the first message of a new chat started by an API request.
+	 * That one send gets the NID deletion and the refresh-on-session-timeout recovery; every other
+	 * send (later chunks, the chat UI) is left alone.
+	 */
+	async sendMessage(chatId, message, { firstOfApiChat = false } = {}) {
 		this.assertNotLimited();
 
-		// Runs for every send: chat UI, API requests and each chunk of a long prompt.
-		await this.deleteNidCookie('before send');
+		// Once per new API chat: the tab is open and loaded, so delete NID right before the first send.
+		if (firstOfApiChat) {
+			await this.deleteNidCookie('new API chat, before the first send');
+		}
 
 		const chat = this.getChat(chatId);
 		const { page } = chat;
 
 		try {
-			const textarea = page
-				.locator(SELECTORS.promptTextarea)
-				.filter({ visible: true })
-				.last();
+			const blocksBeforeSend = await this.submitMessage(page, message);
 
-			await textarea.waitFor({
-				state: 'visible',
-				timeout: UI_WAIT_TIMEOUT_MS
-			});
+			let completion;
+			let waitFromBlock = blocksBeforeSend;
 
-			await textarea.click();
+			for (let refreshes = 0; ; refreshes++) {
+				try {
+					completion = await this.waitForCompletionMarker(page, message, waitFromBlock);
+					break;
+				} catch (error) {
+					if (
+						!firstOfApiChat ||
+						!(error instanceof SessionExpiredError) ||
+						!isRefreshOnSessionTimeout() ||
+						refreshes >= SESSION_REFRESH_ATTEMPTS
+					) {
+						throw error;
+					}
 
-			await textarea.fill(message);
-
-			await page.evaluate((text) => {
-				const textarea = [...document.querySelectorAll('textarea.ITIRGe')]
-					.find((el) => {
-						const rect = el.getBoundingClientRect();
-						const style = window.getComputedStyle(el);
-
-						return (
-							rect.width > 0 &&
-							rect.height > 0 &&
-							style.visibility !== 'hidden' &&
-							style.display !== 'none'
-						);
-					});
-
-				if (!textarea) {
-					throw new Error('Textarea visibile textarea.ITIRGe non trovata');
+					waitFromBlock = await this.refreshAfterSessionTimeout(page, message, refreshes + 1);
 				}
-
-				textarea.focus();
-
-				const valueDescriptor = Object.getOwnPropertyDescriptor(
-					window.HTMLTextAreaElement.prototype,
-					'value'
-				);
-
-				const nativeSetter = valueDescriptor?.set;
-
-				if (nativeSetter) {
-					nativeSetter.call(textarea, text);
-				} else {
-					textarea.value = text;
-				}
-
-				textarea.dispatchEvent(new Event('input', {
-					bubbles: true,
-					cancelable: true
-				}));
-
-				const lastChar = text.slice(-1) || ' ';
-				const keyCode = lastChar.toUpperCase().charCodeAt(0);
-
-				textarea.dispatchEvent(new KeyboardEvent('keydown', {
-					key: lastChar,
-					code: `Key${lastChar.toUpperCase()}`,
-					keyCode,
-					which: keyCode,
-					bubbles: true,
-					cancelable: true
-				}));
-
-				textarea.dispatchEvent(new KeyboardEvent('keyup', {
-					key: lastChar,
-					bubbles: true
-				}));
-			}, message);
-
-			const sendButton = page
-				.locator(SELECTORS.sendButton)
-				.filter({ visible: true })
-				.last();
-
-			await sendButton.waitFor({
-				state: 'visible',
-				timeout: UI_WAIT_TIMEOUT_MS
-			});
-
-			// A repeated prompt must not match the previous turn's finished answer.
-			const blocksBeforeSend = await page.locator(SELECTORS.conversationBlocks).count();
-
-			await sendButton.click();
-
-			const completion = await this.waitForCompletionMarker(page, message, blocksBeforeSend);
+			}
 
 			const conversation = await this.readConversation(chatId);
 			const lastMessage = conversation.at(-1) ?? null;
@@ -1317,7 +1404,7 @@ export class AiModeClient {
 				const sentAt = Date.now();
 
 				try {
-					({ lastMessage } = await this.sendMessage(chatId, messages[index]));
+					({ lastMessage } = await this.sendMessage(chatId, messages[index], { firstOfApiChat: index === 0 }));
 				} catch (error) {
 					// A CAPTCHA in a visible browser is solved by hand, then the interrupted part
 					// goes out again in this same chat instead of starting over in a new one.
