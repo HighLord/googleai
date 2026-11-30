@@ -62,6 +62,9 @@ const TOO_LONG_PATTERN = process.env.TOO_LONG_PATTERN || 'message is too long|tr
 // Optional extra cap on the characters in one chunk; 0 (default) = only CHUNK_SIZE_WORDS applies.
 const CHUNK_MAX_CHARS = readMsEnv('CHUNK_MAX_CHARS', 0);
 
+// How long the "New thread" button may take to appear and clear the conversation.
+const NEW_THREAD_BUTTON_TIMEOUT_MS = readMsEnv('NEW_THREAD_BUTTON_TIMEOUT_MS', 8000);
+
 const FALLBACK_STABLE_MS = readMsEnv('FALLBACK_STABLE_MS', 12000);
 // How many times a request is retried in a fresh tab after Google says the session timed out.
 const SESSION_EXPIRED_RETRIES = readMsEnv('SESSION_EXPIRED_RETRIES', 1);
@@ -98,6 +101,15 @@ const DEBUG_ANSWER = String(process.env.DEBUG_ANSWER ?? '').toLowerCase() === 't
 // the browser and do not close the tab that hit it.
 const isKeepOnLimit = () => String(process.env.KEEP_BROWSER_ON_LIMIT ?? 'true').trim().toLowerCase() !== 'false';
 const isNidDeletionEnabled = () => String(process.env.DELETE_NID_COOKIE ?? '').trim().toLowerCase() === 'true';
+// NEW_THREAD_IN_SAME_TAB=true: instead of opening a new tab for every chat, a finished tab is kept
+// and its "New thread" button is clicked. Read on every use, so editing it needs no restart of the client.
+const isNewThreadInSameTab = () => String(process.env.NEW_THREAD_IN_SAME_TAB ?? '').trim().toLowerCase() === 'true';
+// With NEW_THREAD_IN_SAME_TAB on and DELETE_NID_COOKIE=true, the NID cookie is deleted and the page
+// refreshed once every this many chats (each chat counts, not each batch of messages). Minimum 1.
+const nidResetEveryChats = () => {
+	const parsed = Number.parseInt(process.env.NID_RESET_EVERY_CHATS ?? '', 10);
+	return Number.isFinite(parsed) && parsed >= 1 ? parsed : 5;
+};
 
 function readMsEnv(name, fallback) {
 	const parsed = Number.parseInt(process.env[name] ?? '', 10);
@@ -655,6 +667,11 @@ export class AiModeClient {
 		this.generation = 0;
 		// Set while the browser is being closed and started again.
 		this.restartPromise = null;
+
+		// NEW_THREAD_IN_SAME_TAB: finished tabs waiting to be reused, and how many chats have been
+		// started since the NID cookie was last deleted (or since the browser started).
+		this.idleTabs = [];
+		this.chatsSinceNidReset = 0;
 	}
 
 	async init() {
@@ -699,7 +716,9 @@ export class AiModeClient {
 
 			console.log(
 				`[${nowIso()}] [INIT] DELETE_NID_COOKIE=${isNidDeletionEnabled() ? 'on' : 'off'}, ` +
-				`KEEP_BROWSER_ON_LIMIT=${isKeepOnLimit() ? 'on' : 'off'}`
+				`KEEP_BROWSER_ON_LIMIT=${isKeepOnLimit() ? 'on' : 'off'}, ` +
+				`NEW_THREAD_IN_SAME_TAB=${isNewThreadInSameTab() ? 'on' : 'off'}, ` +
+				`NID_RESET_EVERY_CHATS=${nidResetEveryChats()}`
 			);
 		} catch (error) {
 			console.error(`[${nowIso()}] [ERROR] [INIT] Failed to initialize browser context`);
@@ -737,6 +756,8 @@ export class AiModeClient {
 			console.log(`[${nowIso()}] [BROWSER] Restarting the browser: ${reason}`);
 
 			this.chats.clear();
+			this.idleTabs = [];
+			this.chatsSinceNidReset = 0;
 			this.captchaState = null;
 
 			await this.close();
@@ -845,6 +866,76 @@ export class AiModeClient {
 		}
 	}
 
+	/** Opens a brand-new tab on AI Mode and wires up its logging. */
+	async openFreshPage() {
+		const page = await this.context.newPage();
+
+		page.on('pageerror', (error) => {
+			console.error(`[${nowIso()}] [PAGE_ERROR] ${error.stack || error.message}`);
+		});
+
+		page.on('requestfailed', (request) => {
+			// Google's CSP reporting and ad-quality pings fail in this browser; harmless.
+			if (/csp\.withgoogle\.com|adtrafficquality\.google/.test(request.url())) {
+				return;
+			}
+
+			console.error(
+				`[${nowIso()}] [REQUEST_FAILED] ${request.method()} ${request.url()} :: ${request.failure()?.errorText}`
+			);
+		});
+
+		await page.goto(AIMODE_URL, {
+			waitUntil: 'domcontentloaded',
+			timeout: PAGE_LOAD_TIMEOUT_MS
+		});
+
+		return page;
+	}
+
+	/** Takes a reusable tab that is still open and not sitting on a CAPTCHA, or null. */
+	takeIdleTab() {
+		while (this.idleTabs.length) {
+			const page = this.idleTabs.pop();
+
+			if (!page.isClosed() && !this.isCaptchaPage(page)) {
+				return page;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Clicks "New thread" on a finished tab and waits for an empty conversation. Falls back to
+	 * reloading AI Mode in the same tab when the button is not there or the page does not clear.
+	 */
+	async startNewThread(page) {
+		const button = page.locator(SELECTORS.newThreadButton).filter({ visible: true }).first();
+
+		try {
+			await button.waitFor({ state: 'visible', timeout: NEW_THREAD_BUTTON_TIMEOUT_MS });
+			await button.click();
+
+			await page.waitForFunction(
+				(selector) => document.querySelectorAll(selector).length === 0,
+				SELECTORS.conversationBlocks,
+				{ timeout: NEW_THREAD_BUTTON_TIMEOUT_MS }
+			);
+
+			console.log(`[${nowIso()}] [THREAD] Started a new thread in the same tab.`);
+		} catch (error) {
+			console.error(
+				`[${nowIso()}] [THREAD] "New thread" did not work (${error.message.split('\n')[0]}). Reloading AI Mode in this tab.`
+			);
+
+			await page.goto(AIMODE_URL, {
+				waitUntil: 'domcontentloaded',
+				timeout: PAGE_LOAD_TIMEOUT_MS
+			});
+		}
+	}
+
 	async newChat() {
 		if (this.restartPromise) {
 			await this.restartPromise;
@@ -855,27 +946,36 @@ export class AiModeClient {
 		let page;
 
 		try {
-			page = await this.context.newPage();
+			if (isNewThreadInSameTab()) {
+				page = this.takeIdleTab();
+				const nidResetDue = isNidDeletionEnabled() && this.chatsSinceNidReset >= nidResetEveryChats();
 
-			page.on('pageerror', (error) => {
-				console.error(`[${nowIso()}] [PAGE_ERROR] ${error.stack || error.message}`);
-			});
+				if (page && nidResetDue) {
+					// Every N chats: delete NID, then refresh the tab instead of clicking "New thread".
+					await this.deleteNidCookie(`${this.chatsSinceNidReset} chats since the last reset`);
+					this.chatsSinceNidReset = 0;
 
-			page.on('requestfailed', (request) => {
-				// Google's CSP reporting and ad-quality pings fail in this browser; harmless.
-				if (/csp\.withgoogle\.com|adtrafficquality\.google/.test(request.url())) {
-					return;
+					console.log(`[${nowIso()}] [THREAD] Refreshing the tab after the NID reset.`);
+
+					await page.goto(AIMODE_URL, {
+						waitUntil: 'domcontentloaded',
+						timeout: PAGE_LOAD_TIMEOUT_MS
+					});
+				} else if (page) {
+					await this.startNewThread(page);
+				} else {
+					if (nidResetDue) {
+						await this.deleteNidCookie(`${this.chatsSinceNidReset} chats since the last reset`);
+						this.chatsSinceNidReset = 0;
+					}
+
+					page = await this.openFreshPage();
 				}
 
-				console.error(
-					`[${nowIso()}] [REQUEST_FAILED] ${request.method()} ${request.url()} :: ${request.failure()?.errorText}`
-				);
-			});
-
-			await page.goto(AIMODE_URL, {
-				waitUntil: 'domcontentloaded',
-				timeout: PAGE_LOAD_TIMEOUT_MS
-			});
+				this.chatsSinceNidReset += 1;
+			} else {
+				page = await this.openFreshPage();
+			}
 
 			await this.acceptCookiesIfPresent(page);
 
@@ -1085,7 +1185,8 @@ export class AiModeClient {
 		this.assertNotLimited();
 
 		// Once per new API chat: the tab is open and loaded, so delete NID right before the first send.
-		if (firstOfApiChat) {
+		// (In NEW_THREAD_IN_SAME_TAB mode the NID is handled every NID_RESET_EVERY_CHATS chats in newChat.)
+		if (firstOfApiChat && !isNewThreadInSameTab()) {
 			await this.deleteNidCookie('new API chat, before the first send');
 		}
 
@@ -1425,6 +1526,7 @@ export class AiModeClient {
 		await this.assertNoPendingCaptcha();
 
 		let chatId = null;
+		let succeeded = false;
 
 		try {
 			({ chatId } = await this.newChat());
@@ -1489,6 +1591,8 @@ export class AiModeClient {
 				index += 1;
 			}
 
+			succeeded = true;
+
 			return lastMessage;
 		} catch (error) {
 			if (error instanceof CaptchaRequiredError && chatId) {
@@ -1506,7 +1610,8 @@ export class AiModeClient {
 			throw error;
 		} finally {
 			if (chatId) {
-				await this.discardChat(chatId);
+				// Only a tab that just gave a normal answer is kept for the next chat.
+				await this.discardChat(chatId, { reuse: succeeded });
 			}
 		}
 	}
@@ -1576,7 +1681,7 @@ export class AiModeClient {
 		return resumeIndex;
 	}
 
-	async discardChat(chatId) {
+	async discardChat(chatId, { reuse = false } = {}) {
 		const chat = this.chats.get(chatId);
 
 		if (!chat) {
@@ -1585,6 +1690,18 @@ export class AiModeClient {
 
 		// Forget the chat first so a failed close can never leak a map entry.
 		this.chats.delete(chatId);
+
+		// NEW_THREAD_IN_SAME_TAB: keep the tab for the next chat instead of closing it.
+		if (
+			reuse &&
+			isNewThreadInSameTab() &&
+			!chat.page.isClosed() &&
+			!this.isCaptchaPage(chat.page) &&
+			this.idleTabs.length < Math.max(1, this.limiter.maxConcurrent ?? 1)
+		) {
+			this.idleTabs.push(chat.page);
+			return;
+		}
 
 		try {
 			await chat.page.close();

@@ -342,6 +342,9 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | `SESSION_REFRESH_ATTEMPTS` | `2` | Refreshes allowed per send |
 | `SESSION_AUTOSEND_WAIT_MS` | `15000` | After a refresh, wait this long for the page to re-send before sending it again |
 | `DELETE_NID_COOKIE` | `false` | API requests only: delete Google's `NID` cookie once per new chat, before its first message |
+| `NEW_THREAD_IN_SAME_TAB` | `false` | Start each new API chat with the "New thread" button in the tab that just finished, instead of opening a new tab (falls back to a reload if the button is missing) |
+| `NID_RESET_EVERY_CHATS` | `5` | Only with `NEW_THREAD_IN_SAME_TAB` and `DELETE_NID_COOKIE`: delete `NID` and refresh the tab once every N chats (each chat counts, not each batch of messages) |
+| `NEW_THREAD_BUTTON_TIMEOUT_MS` | `8000` | How long to wait for the "New thread" button / empty conversation before reloading the tab |
 | `AIMODE_URL` | `https://www.google.com/aimode` | Page opened for each chat |
 | `BROWSER_LOCALE` | `it-IT` | Browser language |
 | `BROWSER_TIMEZONE` | `Europe/Rome` | Browser time zone |
