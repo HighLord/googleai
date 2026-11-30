@@ -82,6 +82,8 @@ const CAPTCHA_POLL_INTERVAL_MS = 1000;
 const INTERRUPTED_RETRIES = 1;
 // Set DEBUG_ANSWER=true to log how much of each answer is dropped by cleanup.
 const DEBUG_ANSWER = String(process.env.DEBUG_ANSWER ?? '').toLowerCase() === 'true';
+// Set DELETE_NID_COOKIE=true to delete Google's "NID" cookie before every prompt.
+const DELETE_NID_COOKIE = String(process.env.DELETE_NID_COOKIE ?? '').toLowerCase() === 'true';
 
 function readMsEnv(name, fallback) {
 	const parsed = Number.parseInt(process.env[name] ?? '', 10);
@@ -728,6 +730,20 @@ export class AiModeClient {
 		return chat;
 	}
 
+	/** Deletes the "NID" cookie before a page load or message send, when DELETE_NID_COOKIE=true. */
+	async deleteNidCookie() {
+		if (!DELETE_NID_COOKIE || !this.context) {
+			return;
+		}
+
+		try {
+			await this.context.clearCookies({ name: 'NID' });
+			console.log(`[${nowIso()}] [COOKIE] Deleted the NID cookie.`);
+		} catch (error) {
+			console.error(`[${nowIso()}] [COOKIE] Could not delete the NID cookie: ${error.message}`);
+		}
+	}
+
 	async newChat() {
 		if (this.restartPromise) {
 			await this.restartPromise;
@@ -821,6 +837,9 @@ export class AiModeClient {
 
 	async sendMessage(chatId, message) {
 		this.assertNotLimited();
+
+		// Runs for every send: chat UI, API requests and each chunk of a long prompt.
+		await this.deleteNidCookie();
 
 		const chat = this.getChat(chatId);
 		const { page } = chat;
@@ -1209,6 +1228,8 @@ export class AiModeClient {
 		let chatId = null;
 
 		try {
+			await this.deleteNidCookie();
+
 			({ chatId } = await this.newChat());
 
 			const messages = this.planMessages(prompt, systemPrompt);

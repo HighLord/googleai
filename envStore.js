@@ -43,6 +43,8 @@ export const ENV_DEFINITIONS = [
     description: 'Run Chromium without a visible window. Turn off to sign in to Google or solve a CAPTCHA by hand.' },
   { key: 'INCOGNITO', group: 'Browser', type: 'bool', default: 'false',
     description: 'Use a throwaway profile: no saved Google login, nothing kept after the server stops.' },
+  { key: 'DELETE_NID_COOKIE', group: 'Browser', type: 'bool', default: 'false',
+    description: 'Delete the "NID" cookie before every send (chat, API requests and each chunk of a long prompt).' },
   { key: 'AIMODE_URL', group: 'Browser', type: 'url', default: 'https://www.google.com/aimode',
     description: 'Page opened for every new chat.' },
   { key: 'BROWSER_LOCALE', group: 'Browser', type: 'locale', default: 'it-IT',
