@@ -45,6 +45,8 @@ export const ENV_DEFINITIONS = [
     description: 'Use a throwaway profile: no saved Google login, nothing kept after the server stops.' },
   { key: 'DELETE_NID_COOKIE', group: 'Browser', type: 'bool', default: 'false',
     description: 'Delete the "NID" cookie before every send (chat, API requests and each chunk of a long prompt).' },
+  { key: 'KEEP_BROWSER_ON_LIMIT', group: 'Browser', type: 'bool', default: 'true',
+    description: 'When Google shows the usage-limit notice, do not restart the browser and do not close the tab that hit it.' },
   { key: 'AIMODE_URL', group: 'Browser', type: 'url', default: 'https://www.google.com/aimode',
     description: 'Page opened for every new chat.' },
   { key: 'BROWSER_LOCALE', group: 'Browser', type: 'locale', default: 'it-IT',

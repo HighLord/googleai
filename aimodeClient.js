@@ -82,8 +82,11 @@ const CAPTCHA_POLL_INTERVAL_MS = 1000;
 const INTERRUPTED_RETRIES = 1;
 // Set DEBUG_ANSWER=true to log how much of each answer is dropped by cleanup.
 const DEBUG_ANSWER = String(process.env.DEBUG_ANSWER ?? '').toLowerCase() === 'true';
-// Set DELETE_NID_COOKIE=true to delete Google's "NID" cookie before every prompt.
-const DELETE_NID_COOKIE = String(process.env.DELETE_NID_COOKIE ?? '').toLowerCase() === 'true';
+// Set DELETE_NID_COOKIE=true to delete Google's "NID" cookie before every tab opens and every send.
+// KEEP_BROWSER_ON_LIMIT=true (default): when Google shows the usage-limit notice, do not restart
+// the browser and do not close the tab that hit it.
+const isKeepOnLimit = () => String(process.env.KEEP_BROWSER_ON_LIMIT ?? 'true').trim().toLowerCase() !== 'false';
+const isNidDeletionEnabled = () => String(process.env.DELETE_NID_COOKIE ?? '').trim().toLowerCase() === 'true';
 
 function readMsEnv(name, fallback) {
 	const parsed = Number.parseInt(process.env[name] ?? '', 10);
@@ -649,6 +652,11 @@ export class AiModeClient {
 			}
 
 			this.context.setDefaultTimeout(10000);
+
+			console.log(
+				`[${nowIso()}] [INIT] DELETE_NID_COOKIE=${isNidDeletionEnabled() ? 'on' : 'off'}, ` +
+				`KEEP_BROWSER_ON_LIMIT=${isKeepOnLimit() ? 'on' : 'off'}`
+			);
 		} catch (error) {
 			console.error(`[${nowIso()}] [ERROR] [INIT] Failed to initialize browser context`);
 			console.error(`[${nowIso()}] [ERROR] [INIT] ${error.stack || error.message}`);
@@ -730,17 +738,66 @@ export class AiModeClient {
 		return chat;
 	}
 
-	/** Deletes the "NID" cookie before a page load or message send, when DELETE_NID_COOKIE=true. */
-	async deleteNidCookie() {
-		if (!DELETE_NID_COOKIE || !this.context) {
+	/**
+	 * Deletes the "NID" cookie (every domain/path it exists on) when DELETE_NID_COOKIE=true.
+	 * Called before a new tab opens and before every message send. Always logs what it did
+	 * (never cookie values), so a missing log line means this code did not run at all.
+	 */
+	async deleteNidCookie(reason = '') {
+		const tag = `[${nowIso()}] [COOKIE]${reason ? ` (${reason})` : ''}`;
+
+		if (!isNidDeletionEnabled()) {
+			if (!this.nidDisabledLogged) {
+				this.nidDisabledLogged = true;
+				console.log(
+					`${tag} NID deletion is OFF (DELETE_NID_COOKIE=${JSON.stringify(process.env.DELETE_NID_COOKIE ?? null)}). ` +
+					'Set DELETE_NID_COOKIE=true in .env and restart the server.'
+				);
+			}
+			return;
+		}
+
+		if (!this.context) {
+			console.error(`${tag} NID deletion skipped: no browser context.`);
 			return;
 		}
 
 		try {
+			const findNid = async () => (await this.context.cookies()).filter((cookie) => cookie.name === 'NID');
+			const describe = (cookies) => cookies.map((cookie) => `${cookie.domain}${cookie.path}`).join(', ');
+			const before = await findNid();
+
 			await this.context.clearCookies({ name: 'NID' });
-			console.log(`[${nowIso()}] [COOKIE] Deleted the NID cookie.`);
+
+			let after = await findNid();
+
+			// Fallback: clear by exact domain/path for anything the name filter left behind.
+			for (const cookie of after) {
+				await this.context.clearCookies({ name: 'NID', domain: cookie.domain, path: cookie.path });
+			}
+
+			if (after.length) {
+				after = await findNid();
+			}
+
+			const deleted = before.length - after.length;
+
+			if (!before.length) {
+				const names = [...new Set((await this.context.cookies()).map((cookie) => cookie.name))];
+
+				console.log(
+					`${tag} NID not found, nothing to delete. Cookies in this browser (${names.length}): ` +
+					`${names.join(', ') || 'none'}`
+				);
+			} else if (after.length) {
+				console.error(
+					`${tag} NID FOUND on [${describe(before)}] but ${after.length} could NOT be deleted [${describe(after)}]`
+				);
+			} else {
+				console.log(`${tag} NID found on [${describe(before)}] and deleted (${deleted}).`);
+			}
 		} catch (error) {
-			console.error(`[${nowIso()}] [COOKIE] Could not delete the NID cookie: ${error.message}`);
+			console.error(`${tag} Could not delete the NID cookie: ${error.message}`);
 		}
 	}
 
@@ -750,6 +807,9 @@ export class AiModeClient {
 		}
 
 		this.assertNotLimited();
+
+		// Before the tab exists, so its first page load goes out without the old NID.
+		await this.deleteNidCookie('before new tab');
 
 		let page;
 
@@ -839,7 +899,7 @@ export class AiModeClient {
 		this.assertNotLimited();
 
 		// Runs for every send: chat UI, API requests and each chunk of a long prompt.
-		await this.deleteNidCookie();
+		await this.deleteNidCookie('before send');
 
 		const chat = this.getChat(chatId);
 		const { page } = chat;
@@ -1163,6 +1223,14 @@ export class AiModeClient {
 					// The usage limit normally clears once the browser is closed and started again,
 					// so cancel the pause and retry on a fresh browser. The pause only stays if
 					// the notice comes back after the allowed resets.
+					if (error instanceof UsageLimitError && isKeepOnLimit()) {
+						console.error(
+							`[${nowIso()}] [LIMIT] Usage limit notice. KEEP_BROWSER_ON_LIMIT is on: ` +
+							'not restarting the browser, and the tab stays open.'
+						);
+						throw error;
+					}
+
 					if (error instanceof UsageLimitError && limitResets < LIMIT_BROWSER_RESETS) {
 						limitResets += 1;
 
@@ -1228,8 +1296,6 @@ export class AiModeClient {
 		let chatId = null;
 
 		try {
-			await this.deleteNidCookie();
-
 			({ chatId } = await this.newChat());
 
 			const messages = this.planMessages(prompt, systemPrompt);
@@ -1297,6 +1363,12 @@ export class AiModeClient {
 			if (error instanceof CaptchaRequiredError && chatId) {
 				// raiseCaptcha owns the tab now; leave it open so the CAPTCHA can be solved.
 				this.chats.delete(chatId);
+				chatId = null;
+			}
+
+			if (error instanceof UsageLimitError && chatId && isKeepOnLimit()) {
+				// Leave the tab open (still tracked in this.chats) so the notice can be read.
+				console.log(`[${nowIso()}] [LIMIT] Keeping the tab open (chatId=${chatId}).`);
 				chatId = null;
 			}
 

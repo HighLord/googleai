@@ -336,6 +336,7 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 |---|---:|---|
 | `HEADLESS` | `true` | Run Chromium without a window. Write it in lowercase: only exactly `false` turns it off |
 | `INCOGNITO` | `false` | Throwaway profile, no saved login |
+| `KEEP_BROWSER_ON_LIMIT` | `true` | On the usage-limit notice, don't restart the browser or close the tab |
 | `DELETE_NID_COOKIE` | `false` | Delete Google's `NID` cookie before every send (chat, API, each chunk) |
 | `AIMODE_URL` | `https://www.google.com/aimode` | Page opened for each chat |
 | `BROWSER_LOCALE` | `it-IT` | Browser language |
