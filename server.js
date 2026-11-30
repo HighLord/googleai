@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import { AiModeClient } from './aimodeClient.js';
 import { createOpenAiRouter, sendUsageLimitError, sendSessionExpiredError } from './openaiRoutes.js';
+import { createAnthropicRouter } from './anthropicRoutes.js';
 import { UsageLimitError, SessionExpiredError } from './aimodeClient.js';
 import { SettingsStore, SettingsValidationError, MAX_PROMPT_LENGTH } from './settingsStore.js';
 import { composeChatMessage } from './systemPrompt.js';
@@ -150,6 +151,24 @@ const apiSpec = {
       }
     },
     {
+      method: 'POST',
+      path: '/v1/messages',
+      description: 'Anthropic Messages API compatible (for Claude Code). Stateless, supports system, tools and stream. Accepts x-api-key or Bearer auth.',
+      body: {
+        model: 'string (optional)',
+        max_tokens: 'integer',
+        system: 'string | [{ type: "text", text }] (optional)',
+        messages: '[{ role, content }]',
+        tools: '[{ name, description, input_schema }] (optional)',
+        stream: 'boolean (optional)'
+      }
+    },
+    {
+      method: 'POST',
+      path: '/v1/messages/count_tokens',
+      description: 'Anthropic-compatible token estimate (characters / 4). Nothing is sent to Google.'
+    },
+    {
       method: 'DELETE',
       path: '/chat/:chatId',
       description: 'Closes the browser tab associated with the chat and removes it from memory.'
@@ -188,6 +207,13 @@ const apiSpec = {
     }
   ]
 };
+
+app.use(createAnthropicRouter({
+  client,
+  apiKey: process.env.API_KEY || undefined,
+  modelName: process.env.OPENAI_MODEL_NAME || undefined,
+  getApiSettings: () => settings.get().api
+}));
 
 app.use(createOpenAiRouter({
   client,

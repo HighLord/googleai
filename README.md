@@ -198,6 +198,33 @@ GET    /v1/limit        is Google's usage limit active?
 DELETE /v1/limit        end the pause early
 ```
 
+### Anthropic-compatible routes (for Claude Code)
+
+The same server also speaks the Anthropic Messages API, so Claude Code can use Google AI Mode as its model.
+
+```text
+POST   /v1/messages               system, tools, tool_use / tool_result, stream
+POST   /v1/messages/count_tokens  local estimate (characters / 4), nothing is sent to Google
+GET    /v1/models                 Anthropic format when the anthropic-version header is present
+```
+
+PowerShell (set `ANTHROPIC_AUTH_TOKEN` to your `API_KEY`, or any text when `API_KEY` is unset):
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://localhost:3000"
+$env:ANTHROPIC_AUTH_TOKEN = "x"
+$env:ANTHROPIC_MODEL = "google-ai-mode"
+$env:ANTHROPIC_SMALL_FAST_MODEL = "google-ai-mode"
+claude
+```
+
+Notes:
+- Requests are converted to the same transcript prompt as `/v1/chat/completions`, so the API system prompt, chunking, limits and CAPTCHA handling all apply. Tool calls use the same `<tool_call>` emulation and come back as `tool_use` blocks; check the `[TOOL_PARSE]` log lines if Google answers in prose instead.
+- Auth accepts `x-api-key: <key>` or `Authorization: Bearer <key>`. Errors use Anthropic's format (`{ "type": "error", "error": { "type", "message" } }`): 429 `rate_limit_error`, 529 `overloaded_error` (expired session), 400 `prompt is too long` (so Claude Code compacts).
+- Streaming is simulated, as for OpenAI: the finished answer is replayed as Anthropic SSE events.
+- Claude Code sends one-token `max_tokens: 1` startup probes. They are answered locally without opening a tab. Set `ANTHROPIC_ANSWER_PROBES=false` to send them to Google instead.
+- Claude Code makes many background requests (titles, tool use) and has a very large system prompt, so keep `MAX_CONCURRENT_TABS` and `MIN_REQUEST_INTERVAL_MS` conservative, and expect it to be slow and to hit Google's limits sooner than a normal chat.
+
 ```python
 from openai import OpenAI
 
@@ -298,7 +325,8 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 |---|---:|---|
 | `PORT` | `3000` | HTTP port |
 | `HOST` | `0.0.0.0` | Interface to bind. Use `127.0.0.1` for local-only access |
-| `API_KEY` | unset | When set, `/v1/*` needs `Authorization: Bearer <key>` |
+| `API_KEY` | unset | When set, `/v1/*` needs `Authorization: Bearer <key>` or `x-api-key: <key>` |
+| `ANTHROPIC_ANSWER_PROBES` | `true` | Answer Claude Code's one-token startup probes locally instead of asking Google |
 | `OPENAI_MODEL_NAME` | `google-ai-mode` | Model id returned by `/v1/models` |
 | `SETTINGS_FILE` | `./data/settings.json` | Where the system prompts are saved |
 

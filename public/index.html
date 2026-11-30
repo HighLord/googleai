@@ -194,10 +194,44 @@
     .turn-bot { max-width: 100%; }
 
     .answer {
-      font: 400 17.5px/1.65 var(--serif); white-space: pre-wrap; overflow-wrap: anywhere;
+      font: 400 17.5px/1.65 var(--serif); overflow-wrap: anywhere;
       max-width: 68ch;
     }
     .answer.muted { color: var(--ink-3); font-style: italic; }
+
+    /* Rendered Markdown inside an answer */
+    .answer > :first-child { margin-top: 0; }
+    .answer > :last-child { margin-bottom: 0; }
+    .answer p { margin: 0 0 0.85em; }
+    .answer h1, .answer h2, .answer h3, .answer h4, .answer h5, .answer h6 {
+      font-family: var(--sans); line-height: 1.3; margin: 1.3em 0 0.5em;
+    }
+    .answer h1 { font-size: 1.4em; }
+    .answer h2 { font-size: 1.25em; }
+    .answer h3 { font-size: 1.1em; }
+    .answer h4, .answer h5, .answer h6 { font-size: 1em; }
+    .answer ul, .answer ol { margin: 0 0 0.85em; padding-left: 1.5em; }
+    .answer li { margin: 0.2em 0; }
+    .answer li > ul, .answer li > ol { margin: 0.2em 0 0; }
+    .answer strong { font-weight: 700; }
+    .answer a { color: var(--chat); text-decoration: underline; text-underline-offset: 2px; }
+    .answer code {
+      font: 0.86em var(--mono); background: var(--ground); border: 1px solid var(--line);
+      border-radius: 5px; padding: 0.1em 0.35em;
+    }
+    .answer pre {
+      margin: 0 0 0.85em; padding: 12px 14px; overflow: auto; white-space: pre;
+      background: var(--ground); border: 1px solid var(--line); border-radius: 10px;
+    }
+    .answer pre code { font-size: 14px; line-height: 1.5; background: none; border: 0; padding: 0; }
+    .answer blockquote {
+      margin: 0 0 0.85em; padding: 2px 0 2px 14px; border-left: 3px solid var(--line); color: var(--ink-2);
+    }
+    .answer hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
+    .answer .table-wrap { overflow-x: auto; margin: 0 0 0.85em; }
+    .answer table { border-collapse: collapse; font: 400 15px/1.45 var(--sans); }
+    .answer th, .answer td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+    .answer th { background: var(--ground); font-weight: 600; }
 
     .bot-tools { display: flex; align-items: center; gap: 4px; margin-top: 8px; flex-wrap: wrap; }
 
@@ -607,12 +641,307 @@
           else node.setAttribute(key, value === true ? '' : value);
         }
 
-        for (const kid of kids.flat()) {
+        for (const kid of kids.flat(Infinity)) {
           if (kid != null && kid !== false) node.append(kid);
         }
 
         return node;
       };
+
+      /* ---------- Markdown rendering ---------- */
+      // Google's answer arrives as Markdown text. This turns it into DOM nodes with
+      // el()/createTextNode only (never innerHTML), so nothing in an answer can become markup.
+      // Supported: headings, paragraphs, bold, italic, strikethrough, inline code, fenced code,
+      // links (http/https/mailto only), bare URLs, ordered/unordered/nested lists, tables,
+      // blockquotes and horizontal rules.
+
+      const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+      const LIST_RE = /^(\s*)([*+-]|\d{1,9}[.)])\s+(.*)$/;
+      const HR_RE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+      const FENCE_RE = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)[^\n]*$/;
+      const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+      const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+      const BARE_URL_RE = /^https?:\/\/[^\s<>"']+/i;
+      const isWordChar = (ch) => ch != null && /[\p{L}\p{N}]/u.test(ch);
+
+      function renderInline(text) {
+        const out = [];
+        let plain = '';
+        let i = 0;
+
+        const flush = () => {
+          if (plain) { out.push(document.createTextNode(plain)); plain = ''; }
+        };
+
+        while (i < text.length) {
+          const ch = text[i];
+          const rest = text.slice(i);
+
+          if (ch === '\\' && i + 1 < text.length && /[\\`*_{}\[\]()#+\-.!|~>]/.test(text[i + 1])) {
+            plain += text[i + 1];
+            i += 2;
+            continue;
+          }
+
+          if (ch === '`') {
+            const ticks = /^`+/.exec(rest)[0];
+            const end = text.indexOf(ticks, i + ticks.length);
+
+            if (end > i + ticks.length) {
+              flush();
+              out.push(el('code', {}, text.slice(i + ticks.length, end).replace(/^ (.*) $/, '$1')));
+              i = end + ticks.length;
+              continue;
+            }
+          }
+
+          if (rest.startsWith('**') || rest.startsWith('__')) {
+            const mark = rest.slice(0, 2);
+            const end = text.indexOf(mark, i + 2);
+
+            if (end > i + 2 && !/^\s/.test(text[i + 2]) && !/\s/.test(text[end - 1])
+              && (mark === '**' || (!isWordChar(text[i - 1]) && !isWordChar(text[end + 2])))) {
+              flush();
+              out.push(el('strong', {}, renderInline(text.slice(i + 2, end))));
+              i = end + 2;
+              continue;
+            }
+          }
+
+          if (rest.startsWith('~~')) {
+            const end = text.indexOf('~~', i + 2);
+
+            if (end > i + 2) {
+              flush();
+              out.push(el('del', {}, renderInline(text.slice(i + 2, end))));
+              i = end + 2;
+              continue;
+            }
+          }
+
+          if ((ch === '*' || ch === '_') && i + 1 < text.length && !/\s/.test(text[i + 1]) && text[i + 1] !== ch) {
+            if (ch === '*' || !isWordChar(text[i - 1])) {
+              let end = i + 1;
+
+              while ((end = text.indexOf(ch, end)) !== -1) {
+                const closes = !/\s/.test(text[end - 1]) && text[end + 1] !== ch
+                  && (ch === '*' || !isWordChar(text[end + 1]));
+
+                if (closes) break;
+                end += 1;
+              }
+
+              if (end !== -1 && end > i + 1) {
+                flush();
+                out.push(el('em', {}, renderInline(text.slice(i + 1, end))));
+                i = end + 1;
+                continue;
+              }
+            }
+          }
+
+          if (ch === '[') {
+            const link = /^\[([^\]]+)\]\(\s*<?((?:[^()\s>]|\([^()\s]*\))+)>?(?:\s+"[^"]*")?\s*\)/.exec(rest);
+
+            if (link) {
+              flush();
+
+              if (SAFE_URL.test(link[2])) {
+                out.push(el('a', { href: link[2], target: '_blank', rel: 'noopener noreferrer' }, renderInline(link[1])));
+              } else {
+                out.push(...renderInline(link[1]));
+              }
+
+              i += link[0].length;
+              continue;
+            }
+          }
+
+          if (ch === 'h' && !isWordChar(text[i - 1])) {
+            const bare = BARE_URL_RE.exec(rest);
+
+            if (bare) {
+              const url = bare[0].replace(/[.,;:!?)\]]+$/, '');
+
+              flush();
+              out.push(el('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, url));
+              i += url.length;
+              continue;
+            }
+          }
+
+          plain += ch;
+          i += 1;
+        }
+
+        flush();
+        return out;
+      }
+
+      function splitTableRow(line) {
+        return line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, '|'));
+      }
+
+      function renderMarkdown(source) {
+        const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
+        const root = document.createDocumentFragment();
+        let i = 0;
+
+        const startsBlock = (line, next) =>
+          FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line) || LIST_RE.test(line)
+          || /^\s*>/.test(line) || (line.includes('|') && next != null && TABLE_SEP_RE.test(next));
+
+        function buildList(start) {
+          const first = LIST_RE.exec(lines[start]);
+          const baseIndent = first[1].length;
+          const ordered = /\d/.test(first[2][0]);
+          const list = el(ordered ? 'ol' : 'ul');
+          const startNumber = ordered ? parseInt(first[2], 10) : 1;
+          let lastItem = null;
+          let index = start;
+
+          if (ordered && startNumber !== 1) list.setAttribute('start', String(startNumber));
+
+          while (index < lines.length) {
+            let line = lines[index];
+
+            // One blank line may sit between items of the same list.
+            if (!line.trim() && index + 1 < lines.length) {
+              const upcoming = LIST_RE.exec(lines[index + 1]);
+
+              if (upcoming && upcoming[1].length >= baseIndent) {
+                index += 1;
+                line = lines[index];
+              }
+            }
+
+            const match = LIST_RE.exec(line);
+
+            if (!match || HR_RE.test(line)) break;
+
+            const indent = match[1].length;
+
+            if (indent < baseIndent) break;
+
+            if (indent > baseIndent && lastItem) {
+              const nested = buildList(index);
+
+              lastItem.append(nested.node);
+              index = nested.next;
+              continue;
+            }
+
+            if (/\d/.test(match[2][0]) !== ordered) break;
+
+            lastItem = el('li', {}, renderInline(match[3]));
+            list.append(lastItem);
+            index += 1;
+
+            // Wrapped continuation lines belong to the same item.
+            while (index < lines.length && lines[index].trim() && !startsBlock(lines[index], lines[index + 1])) {
+              lastItem.append(el('br'), ...renderInline(lines[index].trim()));
+              index += 1;
+            }
+          }
+
+          return { node: list, next: index };
+        }
+
+        while (i < lines.length) {
+          const line = lines[i];
+
+          if (!line.trim()) { i += 1; continue; }
+
+          const fence = FENCE_RE.exec(line);
+
+          if (fence) {
+            const marker = fence[1];
+            const body = [];
+
+            i += 1;
+
+            while (i < lines.length && !(lines[i].trim().startsWith(marker) && /^[`~]+\s*$/.test(lines[i].trim()))) {
+              body.push(lines[i]);
+              i += 1;
+            }
+
+            i += 1; // closing fence (or end of text for an unclosed block)
+            root.append(el('pre', {}, el('code', fence[2] ? { 'data-lang': fence[2] } : {}, body.join('\n'))));
+            continue;
+          }
+
+          const heading = HEADING_RE.exec(line);
+
+          if (heading) {
+            root.append(el(`h${heading[1].length}`, {}, renderInline(heading[2])));
+            i += 1;
+            continue;
+          }
+
+          if (HR_RE.test(line)) {
+            root.append(el('hr'));
+            i += 1;
+            continue;
+          }
+
+          if (line.includes('|') && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+            const head = splitTableRow(line);
+            const rows = [];
+
+            i += 2;
+
+            while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+              rows.push(splitTableRow(lines[i]));
+              i += 1;
+            }
+
+            root.append(el('div', { class: 'table-wrap' },
+              el('table', {},
+                el('thead', {}, el('tr', {}, head.map((cell) => el('th', {}, renderInline(cell))))),
+                el('tbody', {}, rows.map((row) =>
+                  el('tr', {}, head.map((_, col) => el('td', {}, renderInline(row[col] ?? ''))))))))); 
+            continue;
+          }
+
+          if (/^\s*>/.test(line)) {
+            const quoted = [];
+
+            while (i < lines.length && /^\s*>/.test(lines[i])) {
+              quoted.push(lines[i].replace(/^\s*>\s?/, ''));
+              i += 1;
+            }
+
+            root.append(el('blockquote', {}, renderMarkdown(quoted.join('\n'))));
+            continue;
+          }
+
+          if (LIST_RE.test(line)) {
+            const list = buildList(i);
+
+            root.append(list.node);
+            i = list.next;
+            continue;
+          }
+
+          const para = [];
+
+          while (i < lines.length && lines[i].trim() && (para.length === 0 || !startsBlock(lines[i], lines[i + 1]))) {
+            para.push(lines[i].trim());
+            i += 1;
+          }
+
+          const kids = [];
+
+          para.forEach((text, index) => {
+            if (index > 0) kids.push(el('br'));
+            kids.push(renderInline(text));
+          });
+
+          root.append(el('p', {}, kids));
+        }
+
+        return root;
+      }
 
       const VIEWS = ['chat', 'settings', 'environment', 'api'];
       const VIEW_TITLES = { chat: 'Chat', settings: 'Settings', environment: 'Environment', api: 'API reference' };
@@ -1056,7 +1385,7 @@
         const links = (turn.links ?? []).filter((link) => link?.href && /^https?:\/\//i.test(link.href));
 
         return el('div', { class: 'turn-bot' },
-          el('div', { class: turn.botText ? 'answer' : 'answer muted' }, turn.botText || 'No answer text was found on the page.'),
+          el('div', { class: turn.botText ? 'answer' : 'answer muted' }, turn.botText ? renderMarkdown(turn.botText) : 'No answer text was found on the page.'),
           el('div', { class: 'bot-tools' },
             turn.botText ? el('button', { class: 'btn quiet', type: 'button', onclick: () => copyWithToast(turn.botText, 'Answer') }, 'Copy answer') : null),
           links.length > 0 ? sourcesList(links) : null);

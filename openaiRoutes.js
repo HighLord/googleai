@@ -42,14 +42,14 @@ const ROLE_LABELS = {
   function: 'Tool'
 };
 
-class InvalidRequestError extends Error {
+export class InvalidRequestError extends Error {
   constructor(message) {
     super(message);
     this.name = 'InvalidRequestError';
   }
 }
 
-class EmptyAnswerError extends Error {
+export class EmptyAnswerError extends Error {
   constructor() {
     super('Google AI Mode returned an empty answer');
     this.name = 'EmptyAnswerError';
@@ -90,7 +90,11 @@ function sha256(value) {
   return crypto.createHash('sha256').update(String(value)).digest();
 }
 
-function createAuthMiddleware(apiKey) {
+const rejectOpenAiAuth = (res) =>
+  sendError(res, 401, 'Incorrect API key provided.', 'invalid_request_error', 'invalid_api_key');
+
+// Accepts "Authorization: Bearer <key>" (OpenAI clients) or "x-api-key: <key>" (Anthropic clients).
+export function createAuthMiddleware(apiKey, reject = rejectOpenAiAuth) {
   if (!apiKey) {
     return (_req, _res, next) => next();
   }
@@ -98,14 +102,15 @@ function createAuthMiddleware(apiKey) {
   const expectedDigest = sha256(apiKey);
 
   return (req, res, next) => {
-    const match = /^Bearer\s+(.+)$/i.exec(req.get('authorization') ?? '');
+    const bearer = /^Bearer\s+(.+)$/i.exec(req.get('authorization') ?? '')?.[1];
+    const provided = bearer ?? req.get('x-api-key');
 
     // Comparing fixed-length digests keeps the comparison constant-time.
-    if (match && crypto.timingSafeEqual(sha256(match[1]), expectedDigest)) {
+    if (provided && crypto.timingSafeEqual(sha256(provided), expectedDigest)) {
       return next();
     }
 
-    return sendError(res, 401, 'Incorrect API key provided.', 'invalid_request_error', 'invalid_api_key');
+    return reject(res);
   };
 }
 
@@ -181,7 +186,7 @@ export function buildPrompt(messages, tools = []) {
 // prompt can never turn an invalid request into a valid-looking one.
 // Returns the prompt to send and the saved system prompt that was added to it ('' when
 // none was), so a chunked prompt can repeat it in its final part.
-function buildPromptWithSystemPrompt(messages, apiSettings, tools) {
+export function buildPromptWithSystemPrompt(messages, apiSettings, tools) {
   const clientPrompt = buildPrompt(messages, tools);
   const withSystemPrompt = applyApiSystemPrompt(messages, apiSettings);
 
@@ -195,7 +200,7 @@ function buildPromptWithSystemPrompt(messages, apiSettings, tools) {
   };
 }
 
-function estimateTokens(text) {
+export function estimateTokens(text) {
   return Math.ceil(text.length / CHARS_PER_TOKEN_ESTIMATE);
 }
 
@@ -203,10 +208,10 @@ function estimateTokens(text) {
 // the answer is cut into small pieces and written out with a short pause between
 // them. Joining every piece gives back the original text byte for byte, so
 // spaces, indentation and blank lines (markdown, code blocks) are untouched.
-const STREAM_CHUNK_DELAY_MS = readNonNegativeInt(process.env.STREAM_CHUNK_DELAY_MS, 15);
-const STREAM_WORDS_PER_CHUNK = Math.max(1, readNonNegativeInt(process.env.STREAM_WORDS_PER_CHUNK, 1));
+export const STREAM_CHUNK_DELAY_MS = readNonNegativeInt(process.env.STREAM_CHUNK_DELAY_MS, 15);
+export const STREAM_WORDS_PER_CHUNK = Math.max(1, readNonNegativeInt(process.env.STREAM_WORDS_PER_CHUNK, 1));
 // Upper bound for the whole simulated stream, so long answers do not drag on.
-const STREAM_MAX_DURATION_MS = readNonNegativeInt(process.env.STREAM_MAX_DURATION_MS, 8000);
+export const STREAM_MAX_DURATION_MS = readNonNegativeInt(process.env.STREAM_MAX_DURATION_MS, 8000);
 
 function readNonNegativeInt(value, fallback) {
   const parsed = Number.parseInt(value ?? '', 10);
@@ -233,13 +238,13 @@ export function splitIntoStreamChunks(text, wordsPerChunk = 1) {
   return chunks;
 }
 
-const STREAM_ARGUMENT_SLICE = 32;
+export const STREAM_ARGUMENT_SLICE = 32;
 
 // Google sometimes answers with its search-engine fallback instead of a reply.
 const NO_RESPONSE_PATTERN = /no response available for this search|try asking something else/i;
 const NO_RESPONSE_RETRIES = readNonNegativeInt(process.env.NO_RESPONSE_RETRIES, 1);
 
-function sleep(ms) {
+export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -356,6 +361,33 @@ async function sendStream(req, res, { id, created, model, content, toolCalls = [
   }
 }
 
+// Asks Google, retrying once when it answers with its search fallback. Throws EmptyAnswerError
+// when there is still nothing usable. Shared by the OpenAI and Anthropic routes.
+export async function askGoogle(client, prompt, systemPrompt = '') {
+  let rawAnswer = '';
+
+  for (let attempt = 0; attempt <= NO_RESPONSE_RETRIES; attempt++) {
+    const lastMessage = await client.ask(prompt, { systemPrompt });
+    rawAnswer = lastMessage?.botText?.trim() ?? '';
+
+    const noAnswer = !rawAnswer || (rawAnswer.length < 200 && NO_RESPONSE_PATTERN.test(rawAnswer));
+
+    if (!noAnswer || attempt === NO_RESPONSE_RETRIES) {
+      break;
+    }
+
+    console.log(
+      `[${new Date().toISOString()}] [RETRY] Google gave no usable answer (attempt ${attempt + 1}): ${JSON.stringify(rawAnswer.slice(0, 120))}`
+    );
+  }
+
+  if (!rawAnswer) {
+    throw new EmptyAnswerError();
+  }
+
+  return rawAnswer;
+}
+
 function handleError(res, error) {
   // Once a stream has started the status line is gone; just close the connection.
   if (res.headersSent) {
@@ -452,26 +484,7 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
         ` mode=${apiSettings?.mode ?? '-'} applied=${Boolean(systemPrompt)}`
       );
 
-      let rawAnswer = '';
-
-      for (let attempt = 0; attempt <= NO_RESPONSE_RETRIES; attempt++) {
-        const lastMessage = await client.ask(prompt, { systemPrompt });
-        rawAnswer = lastMessage?.botText?.trim() ?? '';
-
-        const noAnswer = !rawAnswer || (rawAnswer.length < 200 && NO_RESPONSE_PATTERN.test(rawAnswer));
-
-        if (!noAnswer || attempt === NO_RESPONSE_RETRIES) {
-          break;
-        }
-
-        console.log(
-          `[${new Date().toISOString()}] [RETRY] Google gave no usable answer (attempt ${attempt + 1}): ${JSON.stringify(rawAnswer.slice(0, 120))}`
-        );
-      }
-
-      if (!rawAnswer) {
-        throw new EmptyAnswerError();
-      }
+      const rawAnswer = await askGoogle(client, prompt, systemPrompt);
 
       let answer = rawAnswer;
       let toolCalls = [];
