@@ -68,6 +68,10 @@ const SESSION_EXPIRED_RETRIES = readMsEnv('SESSION_EXPIRED_RETRIES', 1);
 // REFRESH_ON_SESSION_TIMEOUT=true (default): on "Your session timed out", reload the same tab and wait
 // for the page to send the prompt again by itself instead of opening a new tab and resending.
 const isRefreshOnSessionTimeout = () => String(process.env.REFRESH_ON_SESSION_TIMEOUT ?? 'true').trim().toLowerCase() !== 'false';
+// Matches Google's "Your session timed out. Refreshing the page should fix that." notice when it is
+// the last thing in the turn or on the page (it is not always inside the reply element). The text
+// before it is not checked, so a prompt that merely quotes the notice does not trigger it.
+const SESSION_NOTICE_PATTERN = process.env.SESSION_NOTICE_PATTERN || 'session (?:has )?timed out';
 // How many times one send may be recovered by refreshing the tab.
 const SESSION_REFRESH_ATTEMPTS = readMsEnv('SESSION_REFRESH_ATTEMPTS', 2);
 // After a refresh, how long to wait for the page to send the prompt by itself before sending it again.
@@ -503,7 +507,8 @@ function captureCompletionSnapshot({
 	readyAnnouncementText,
 	minBlockIndex,
 	minPrefixLength,
-	rejectionPattern
+	rejectionPattern,
+	sessionNoticePattern = ''
 }) {
 	const normalize = (value) =>
 		String(value ?? '')
@@ -545,11 +550,39 @@ function captureCompletionSnapshot({
 	const isRejected = (block) =>
 		looksRejected(tailOf(block?.innerText)) || looksRejected(tailOf(document.body?.innerText));
 
+	// "Your session timed out. Refreshing the page should fix that. Refresh page" is shown at the end
+	// of the turn / page, often outside the reply element, so the tail of both is checked.
+	let sessionRegex = null;
+
+	try {
+		sessionRegex = sessionNoticePattern ? new RegExp(`(?:${sessionNoticePattern}).{0,160}$`, 'i') : null;
+	} catch {
+		sessionRegex = null;
+	}
+
+	const sessionTailOf = (value) => normalize(value).slice(-220);
+	const findSessionNotice = (block) => {
+		if (!sessionRegex) {
+			return '';
+		}
+
+		for (const text of [sessionTailOf(block?.innerText), sessionTailOf(document.body?.innerText)]) {
+			if (sessionRegex.test(text)) {
+				return text;
+			}
+		}
+
+		return '';
+	};
+
 	const describeBlock = (index, matchedBy) => {
 		const replyNode = blocks[index].querySelector(selectors.botReply);
 		const botText = normalize(replyNode?.innerText);
+		const sessionNotice = findSessionNotice(blocks[index]);
 
 		return {
+			sessionExpired: Boolean(sessionNotice),
+			sessionNotice,
 			matched: true,
 			matchedBy,
 			blockIndex: index,
@@ -576,7 +609,11 @@ function captureCompletionSnapshot({
 		return describeBlock(blocks.length - 1, 'position');
 	}
 
+	const pageSessionNotice = findSessionNotice(null);
+
 	return {
+		sessionExpired: Boolean(pageSessionNotice),
+		sessionNotice: pageSessionNotice,
 		matched: false,
 		matchedBy: null,
 		blockIndex: -1,
@@ -1145,11 +1182,18 @@ export class AiModeClient {
 					readyAnnouncementText: READY_ANNOUNCEMENT_TEXT,
 					minBlockIndex,
 					minPrefixLength: MIN_TRUNCATED_PREFIX_LENGTH,
-					rejectionPattern: TOO_LONG_PATTERN
+					rejectionPattern: TOO_LONG_PATTERN,
+					sessionNoticePattern: SESSION_NOTICE_PATTERN
 				});
 
 				if (snapshot.rejected) {
 					throw new MessageTooLongError();
+				}
+
+				// The session notice can sit outside the reply element, so it is checked on its own.
+				if (snapshot.sessionExpired) {
+					console.error(`[${nowIso()}] [SESSION] Session notice on the page: ${JSON.stringify(snapshot.sessionNotice.slice(-120))}`);
+					throw new SessionExpiredError(snapshot.sessionNotice);
 				}
 
 				// Only the reply element is checked, never the whole page: a prompt that

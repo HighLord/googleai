@@ -338,6 +338,7 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | `INCOGNITO` | `false` | Throwaway profile, no saved login |
 | `KEEP_BROWSER_ON_LIMIT` | `true` | On the usage-limit notice, don't restart the browser or close the tab |
 | `REFRESH_ON_SESSION_TIMEOUT` | `true` | API requests only: if the first message of a new chat gets "session timed out", reload the same tab, wait for the page to re-send it, then continue with the next chunk |
+| `SESSION_NOTICE_PATTERN` | `session (?:has )?timed out` | Regex for the notice, matched at the end of the turn or page |
 | `SESSION_REFRESH_ATTEMPTS` | `2` | Refreshes allowed per send |
 | `SESSION_AUTOSEND_WAIT_MS` | `15000` | After a refresh, wait this long for the page to re-send before sending it again |
 | `DELETE_NID_COOKIE` | `false` | API requests only: delete Google's `NID` cookie once per new chat, before its first message |

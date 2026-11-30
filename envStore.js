@@ -53,6 +53,8 @@ export const ENV_DEFINITIONS = [
     description: 'How many times one send may be recovered by refreshing the tab.' },
   { key: 'SESSION_AUTOSEND_WAIT_MS', group: 'Browser', type: 'int', default: '15000',
     description: 'After a refresh, how long to wait for the page to send the prompt by itself before sending it again.' },
+  { key: 'SESSION_NOTICE_PATTERN', group: 'Google notices', type: 'string', default: 'session (?:has )?timed out',
+    description: 'Regex for the "session timed out" notice, matched at the end of the turn or page. Change it if Google words it differently in your language.' },
   { key: 'AIMODE_URL', group: 'Browser', type: 'url', default: 'https://www.google.com/aimode',
     description: 'Page opened for every new chat.' },
   { key: 'BROWSER_LOCALE', group: 'Browser', type: 'locale', default: 'it-IT',
