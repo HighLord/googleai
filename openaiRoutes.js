@@ -3,7 +3,9 @@ import express from 'express';
 import {
   CaptchaRequiredError,
   CompletionTimeoutError,
+  GenerationFailedError,
   MessageTooLongError,
+  RequestAbortedError,
   SessionExpiredError,
   UsageLimitError
 } from './aimodeClient.js';
@@ -363,11 +365,11 @@ async function sendStream(req, res, { id, created, model, content, toolCalls = [
 
 // Asks Google, retrying once when it answers with its search fallback. Throws EmptyAnswerError
 // when there is still nothing usable. Shared by the OpenAI and Anthropic routes.
-export async function askGoogle(client, prompt, systemPrompt = '') {
+export async function askGoogle(client, prompt, systemPrompt = '', options = {}) {
   let rawAnswer = '';
 
   for (let attempt = 0; attempt <= NO_RESPONSE_RETRIES; attempt++) {
-    const lastMessage = await client.ask(prompt, { systemPrompt });
+    const lastMessage = await client.ask(prompt, { systemPrompt, ...options });
     rawAnswer = lastMessage?.botText?.trim() ?? '';
 
     const noAnswer = !rawAnswer || (rawAnswer.length < 200 && NO_RESPONSE_PATTERN.test(rawAnswer));
@@ -393,6 +395,14 @@ function handleError(res, error) {
   if (res.headersSent) {
     if (!res.writableEnded) {
       res.end();
+    }
+
+    return undefined;
+  }
+
+  if (error instanceof RequestAbortedError) {
+    if (!res.writableEnded) {
+      res.status(499).end();
     }
 
     return undefined;
@@ -438,6 +448,10 @@ function handleError(res, error) {
     return sendError(res, 502, error.message, 'server_error', 'empty_answer');
   }
 
+  if (error instanceof GenerationFailedError) {
+    return sendError(res, 502, error.message, 'server_error', 'generation_failed');
+  }
+
   console.error(`[${new Date().toISOString()}] [OPENAI_ROUTE] ${error.stack || error.message}`);
 
   return sendError(res, 500, error.message, 'server_error', 'internal_error');
@@ -473,6 +487,15 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
   });
 
   router.post('/v1/chat/completions', async (req, res) => {
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort(new RequestAbortedError('Client disconnected before completion.'));
+      }
+    };
+
+    res.on('close', onClientClose);
+
     try {
       const body = req.body ?? {};
       const tools = body.tool_choice === 'none' ? [] : normalizeTools(body.tools, body.functions);
@@ -484,7 +507,11 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
         ` mode=${apiSettings?.mode ?? '-'} applied=${Boolean(systemPrompt)}`
       );
 
-      const rawAnswer = await askGoogle(client, prompt, systemPrompt);
+      const rawAnswer = await askGoogle(client, prompt, systemPrompt, {
+        signal: abortController.signal,
+        conversationMessages: body.messages,
+        tools
+      });
 
       let answer = rawAnswer;
       let toolCalls = [];
@@ -557,6 +584,8 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
       });
     } catch (error) {
       return handleError(res, error);
+    } finally {
+      res.off('close', onClientClose);
     }
   });
 

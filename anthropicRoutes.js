@@ -3,7 +3,9 @@ import express from 'express';
 import {
   CaptchaRequiredError,
   CompletionTimeoutError,
+  GenerationFailedError,
   MessageTooLongError,
+  RequestAbortedError,
   SessionExpiredError,
   UsageLimitError
 } from './aimodeClient.js';
@@ -57,6 +59,14 @@ function handleAnthropicError(res, error) {
     return undefined;
   }
 
+  if (error instanceof RequestAbortedError) {
+    if (!res.writableEnded) {
+      res.status(499).end();
+    }
+
+    return undefined;
+  }
+
   if (error instanceof InvalidRequestError) {
     return sendAnthropicError(res, 400, 'invalid_request_error', error.message);
   }
@@ -97,7 +107,7 @@ function handleAnthropicError(res, error) {
     return sendAnthropicError(res, 504, 'api_error', error.message);
   }
 
-  if (error instanceof EmptyAnswerError) {
+  if (error instanceof EmptyAnswerError || error instanceof GenerationFailedError) {
     return sendAnthropicError(res, 502, 'api_error', error.message);
   }
 
@@ -405,6 +415,15 @@ export function createAnthropicRouter({ client, apiKey, modelName = DEFAULT_MODE
   });
 
   router.post('/v1/messages', async (req, res) => {
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort(new RequestAbortedError('Client disconnected before completion.'));
+      }
+    };
+
+    res.on('close', onClientClose);
+
     try {
       const body = req.body ?? {};
 
@@ -431,7 +450,11 @@ export function createAnthropicRouter({ client, apiKey, modelName = DEFAULT_MODE
       } else {
         const apiSettings = getApiSettings?.();
         const { prompt, systemPrompt } = buildPromptWithSystemPrompt(messages, apiSettings, tools);
-        const rawAnswer = await askGoogle(client, prompt, systemPrompt);
+        const rawAnswer = await askGoogle(client, prompt, systemPrompt, {
+          signal: abortController.signal,
+          conversationMessages: messages,
+          tools
+        });
 
         let answer = rawAnswer;
         let toolCalls = [];
@@ -479,6 +502,8 @@ export function createAnthropicRouter({ client, apiKey, modelName = DEFAULT_MODE
       });
     } catch (error) {
       return handleAnthropicError(res, error);
+    } finally {
+      res.off('close', onClientClose);
     }
   });
 

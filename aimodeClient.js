@@ -4,7 +4,16 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { RequestLimiter } from './requestLimiter.js';
-import { planMessages } from './promptChunker.js';
+import {
+	planMessageParts,
+	wrapPart,
+	wrapSinglePrompt,
+	pickRandomFramingVariant,
+	INTERMEDIATE_FRAMING_COUNT,
+	FINAL_FRAMING_COUNT,
+	SINGLE_FRAMING_COUNT
+} from './promptChunker.js';
+import { renderToolsBlock } from './toolBridge.js';
 import { UsageLimitError, SessionExpiredError, isLimitText, isSessionExpiredText } from './usageLimit.js';
 
 export { UsageLimitError, SessionExpiredError };
@@ -111,6 +120,14 @@ const nidResetEveryChats = () => {
 	return Number.isFinite(parsed) && parsed >= 1 ? parsed : 5;
 };
 
+// Matches Google's "Something went wrong and an AI response wasn't generated." failure notice.
+const GENERATION_ERROR_PATTERN =
+	process.env.GENERATION_ERROR_PATTERN || "something went wrong.{0,80}(?:ai response wasn'?t generated|wasn'?t generated)";
+// How many times a failed batch is resent in the same chat with a different random framing.
+const GENERATION_ERROR_RETRIES = readMsEnv('GENERATION_ERROR_RETRIES', 4);
+// How long an interrupted mid-batch chat tab is kept open waiting for a steering request.
+const STEER_HANDOFF_TTL_MS = readMsEnv('STEER_HANDOFF_TTL_MS', 15000);
+
 function readMsEnv(name, fallback) {
 	const parsed = Number.parseInt(process.env[name] ?? '', 10);
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
@@ -138,6 +155,135 @@ export class CompletionTimeoutError extends Error {
 		super(`AI Mode response did not complete within ${timeoutMs}ms${reason}`);
 		this.name = 'CompletionTimeoutError';
 	}
+}
+
+export class GenerationFailedError extends Error {
+	constructor(notice = "Something went wrong and an AI response wasn't generated.") {
+		const cleaned = String(notice ?? '').replace(/\s+/g, ' ').trim();
+		super(cleaned || "Something went wrong and an AI response wasn't generated.");
+		this.name = 'GenerationFailedError';
+		this.notice = this.message;
+	}
+}
+
+export class RequestAbortedError extends Error {
+	constructor(message = 'Request was aborted or superseded by a steering message.') {
+		super(message);
+		this.name = 'RequestAbortedError';
+	}
+}
+
+let generationErrorRegex = null;
+
+try {
+	generationErrorRegex = new RegExp(GENERATION_ERROR_PATTERN, 'i');
+} catch {
+	generationErrorRegex = /something went wrong.{0,80}ai response wasn'?t generated/i;
+}
+
+export function isGenerationErrorText(text) {
+	const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+	return value.length > 0 && value.length < 300 && generationErrorRegex.test(value);
+}
+
+function abortableSleep(ms, signal) {
+	if (!signal) {
+		return new Promise((resolve) => setTimeout(resolve, ms));
+	}
+
+	if (signal.aborted) {
+		return Promise.reject(new RequestAbortedError());
+	}
+
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(new RequestAbortedError());
+		};
+
+		const timer = setTimeout(() => {
+			signal.removeEventListener('abort', onAbort);
+			resolve();
+		}, ms);
+
+		signal.addEventListener('abort', onAbort, { once: true });
+	});
+}
+
+function extractMessageText(content) {
+	if (typeof content === 'string') {
+		return content.trim();
+	}
+
+	if (Array.isArray(content)) {
+		return content
+			.filter((part) => part?.type === 'text' && typeof part.text === 'string')
+			.map((part) => part.text)
+			.join('\n')
+			.trim();
+	}
+
+	return '';
+}
+
+/**
+ * Extracts the new user steering message when a new API request arrives to redirect
+ * an active or recently-interrupted mid-batch conversation. Returns null if the new
+ * request does not look like a steering/redirect of the previous conversation.
+ */
+export function findSteeringDelta(prevMessages, nextMessages) {
+	if (!Array.isArray(prevMessages) || !Array.isArray(nextMessages) || nextMessages.length === 0) {
+		return null;
+	}
+
+	const lastNext = nextMessages.at(-1);
+
+	if (lastNext?.role !== 'user') {
+		return null;
+	}
+
+	const lastNextText = extractMessageText(lastNext.content);
+
+	if (!lastNextText) {
+		return null;
+	}
+
+	// Find common prefix length by role + text.
+	let prefix = 0;
+	const minLen = Math.min(prevMessages.length, nextMessages.length);
+
+	while (prefix < minLen) {
+		const a = prevMessages[prefix];
+		const b = nextMessages[prefix];
+
+		if (a?.role !== b?.role || extractMessageText(a?.content) !== extractMessageText(b?.content)) {
+			break;
+		}
+
+		prefix += 1;
+	}
+
+	// Standard steering: same conversation prefix with one or more new trailing messages.
+	if (prefix >= 1 && nextMessages.length > prefix) {
+		const trailingUsers = nextMessages
+			.slice(prefix)
+			.filter((msg) => msg?.role === 'user')
+			.map((msg) => extractMessageText(msg.content))
+			.filter(Boolean);
+
+		return trailingUsers.length > 0 ? trailingUsers.join('\n\n') : lastNextText;
+	}
+
+	// Fallback if earlier history was compacted/edited: same first message (e.g. system prompt)
+	// or multi-turn conversation ending with a different user message.
+	const prevLastUser = [...prevMessages].reverse().find((msg) => msg?.role === 'user');
+	const prevLastUserText = extractMessageText(prevLastUser?.content);
+
+	if (lastNextText !== prevLastUserText && nextMessages.length > 1) {
+		return lastNextText;
+	}
+
+	return null;
 }
 
 function nowIso() {
@@ -520,7 +666,8 @@ function captureCompletionSnapshot({
 	minBlockIndex,
 	minPrefixLength,
 	rejectionPattern,
-	sessionNoticePattern = ''
+	sessionNoticePattern = '',
+	generationErrorPattern = ''
 }) {
 	const normalize = (value) =>
 		String(value ?? '')
@@ -587,14 +734,43 @@ function captureCompletionSnapshot({
 		return '';
 	};
 
+	let generationErrorRegex = null;
+
+	try {
+		generationErrorRegex = generationErrorPattern ? new RegExp(`(?:${generationErrorPattern})[\\s.!?]*$`, 'i') : null;
+	} catch {
+		generationErrorRegex = null;
+	}
+
+	const findGenerationError = (block, botText) => {
+		if (!generationErrorRegex) {
+			return '';
+		}
+
+		if (botText && botText.length < 300 && generationErrorRegex.test(botText)) {
+			return botText;
+		}
+
+		for (const text of [sessionTailOf(block?.innerText), sessionTailOf(document.body?.innerText)]) {
+			if (generationErrorRegex.test(text)) {
+				return text;
+			}
+		}
+
+		return '';
+	};
+
 	const describeBlock = (index, matchedBy) => {
 		const replyNode = blocks[index].querySelector(selectors.botReply);
 		const botText = normalize(replyNode?.innerText);
 		const sessionNotice = findSessionNotice(blocks[index]);
+		const generationError = findGenerationError(blocks[index], botText);
 
 		return {
 			sessionExpired: Boolean(sessionNotice),
 			sessionNotice,
+			generationError: Boolean(generationError),
+			generationErrorText: generationError,
 			matched: true,
 			matchedBy,
 			blockIndex: index,
@@ -622,10 +798,13 @@ function captureCompletionSnapshot({
 	}
 
 	const pageSessionNotice = findSessionNotice(null);
+	const pageGenerationError = findGenerationError(null, '');
 
 	return {
 		sessionExpired: Boolean(pageSessionNotice),
 		sessionNotice: pageSessionNotice,
+		generationError: Boolean(pageGenerationError),
+		generationErrorText: pageGenerationError,
 		matched: false,
 		matchedBy: null,
 		blockIndex: -1,
@@ -672,6 +851,10 @@ export class AiModeClient {
 		// started since the NID cookie was last deleted (or since the browser started).
 		this.idleTabs = [];
 		this.chatsSinceNidReset = 0;
+
+		// Active mid-batch API session and parked handoff session for immediate user steering.
+		this.activeSession = null;
+		this.steerableSession = null;
 	}
 
 	async init() {
@@ -1181,8 +1364,12 @@ export class AiModeClient {
 	 * That one send gets the NID deletion and the refresh-on-session-timeout recovery; every other
 	 * send (later chunks, the chat UI) is left alone.
 	 */
-	async sendMessage(chatId, message, { firstOfApiChat = false } = {}) {
+	async sendMessage(chatId, message, { firstOfApiChat = false, signal = null } = {}) {
 		this.assertNotLimited();
+
+		if (signal?.aborted) {
+			throw new RequestAbortedError();
+		}
 
 		// Once per new API chat: the tab is open and loaded, so delete NID right before the first send.
 		// (In NEW_THREAD_IN_SAME_TAB mode the NID is handled every NID_RESET_EVERY_CHATS chats in newChat.)
@@ -1201,7 +1388,7 @@ export class AiModeClient {
 
 			for (let refreshes = 0; ; refreshes++) {
 				try {
-					completion = await this.waitForCompletionMarker(page, message, waitFromBlock);
+					completion = await this.waitForCompletionMarker(page, message, waitFromBlock, { signal });
 					break;
 				} catch (error) {
 					if (
@@ -1220,6 +1407,10 @@ export class AiModeClient {
 			const conversation = await this.readConversation(chatId);
 			const lastMessage = conversation.at(-1) ?? null;
 
+			if (isGenerationErrorText(lastMessage?.botText)) {
+				throw new GenerationFailedError(lastMessage.botText);
+			}
+
 			// waitForCompletionMarker throws on a limit notice, so reaching here means a real reply.
 			this.noteAnswered();
 
@@ -1228,7 +1419,7 @@ export class AiModeClient {
 				lastMessage
 			};
 		} catch (error) {
-			if (error instanceof CaptchaRequiredError) {
+			if (error instanceof CaptchaRequiredError || error instanceof RequestAbortedError) {
 				throw error;
 			}
 
@@ -1248,7 +1439,7 @@ export class AiModeClient {
 		page,
 		expectedUserText,
 		minBlockIndex = 0,
-		{ maxMs = COMPLETION_TIMEOUT_MS, idleMs = COMPLETION_IDLE_TIMEOUT_MS } = {}
+		{ maxMs = COMPLETION_TIMEOUT_MS, idleMs = COMPLETION_IDLE_TIMEOUT_MS, signal = null } = {}
 	) {
 		const start = Date.now();
 
@@ -1261,6 +1452,10 @@ export class AiModeClient {
 
 		try {
 			while (true) {
+				if (signal?.aborted) {
+					throw new RequestAbortedError();
+				}
+
 				const checkedAt = Date.now();
 
 				if (checkedAt - start >= maxMs) {
@@ -1284,7 +1479,8 @@ export class AiModeClient {
 					minBlockIndex,
 					minPrefixLength: MIN_TRUNCATED_PREFIX_LENGTH,
 					rejectionPattern: TOO_LONG_PATTERN,
-					sessionNoticePattern: SESSION_NOTICE_PATTERN
+					sessionNoticePattern: SESSION_NOTICE_PATTERN,
+					generationErrorPattern: GENERATION_ERROR_PATTERN
 				});
 
 				if (snapshot.rejected) {
@@ -1295,6 +1491,11 @@ export class AiModeClient {
 				if (snapshot.sessionExpired) {
 					console.error(`[${nowIso()}] [SESSION] Session notice on the page: ${JSON.stringify(snapshot.sessionNotice.slice(-120))}`);
 					throw new SessionExpiredError(snapshot.sessionNotice);
+				}
+
+				if (snapshot.generationError && snapshot.blockIndex >= minBlockIndex) {
+					console.error(`[${nowIso()}] [GEN_ERROR] Google failed to generate a response: ${JSON.stringify(snapshot.generationErrorText.slice(-160))}`);
+					throw new GenerationFailedError(snapshot.generationErrorText);
 				}
 
 				// Only the reply element is checked, never the whole page: a prompt that
@@ -1341,13 +1542,15 @@ export class AiModeClient {
 					}
 				}
 
-				await page.waitForTimeout(COMPLETION_POLL_INTERVAL_MS);
+				await abortableSleep(COMPLETION_POLL_INTERVAL_MS, signal);
 			}
 		} catch (error) {
 			if (
 				error instanceof CaptchaRequiredError ||
 				error instanceof UsageLimitError ||
-				error instanceof SessionExpiredError
+				error instanceof SessionExpiredError ||
+				error instanceof GenerationFailedError ||
+				error instanceof RequestAbortedError
 			) {
 				throw error;
 			}
@@ -1438,11 +1641,134 @@ export class AiModeClient {
 	 * systemPrompt: the saved API system prompt, when one was applied to this request. It is
 	 * repeated in the final part of a chunked prompt; unchunked prompts already contain it.
 	 */
-	async ask(prompt, { systemPrompt = '' } = {}) {
+	parkSteerableSession(session) {
+		if (this.steerableSession) {
+			clearTimeout(this.steerableSession.timer);
+			const oldChatId = this.steerableSession.chatId;
+			this.steerableSession = null;
+
+			if (oldChatId && oldChatId !== session.chatId) {
+				this.discardChat(oldChatId, { reuse: false }).catch(() => {});
+			}
+		}
+
+		const timer = setTimeout(() => {
+			if (this.steerableSession?.chatId === session.chatId) {
+				console.log(`[${nowIso()}] [STEER] Parked chatId=${session.chatId} expired without follow-up, closing.`);
+				this.steerableSession = null;
+				this.discardChat(session.chatId, { reuse: false }).catch(() => {});
+			}
+		}, STEER_HANDOFF_TTL_MS);
+
+		if (typeof timer.unref === 'function') {
+			timer.unref();
+		}
+
+		this.steerableSession = { ...session, timer };
+		console.log(
+			`[${nowIso()}] [STEER] Parked chatId=${session.chatId} at batch ${session.sentCount}/${session.totalCount} for immediate steering.`
+		);
+	}
+
+	claimSteerableSession() {
+		const parked = this.steerableSession;
+
+		if (!parked) {
+			return null;
+		}
+
+		clearTimeout(parked.timer);
+		this.steerableSession = null;
+		return parked;
+	}
+
+	preemptActiveSessionForSteering() {
+		const active = this.activeSession;
+
+		if (!active || active.preempted) {
+			return false;
+		}
+
+		active.preempted = true;
+		console.log(
+			`[${nowIso()}] [STEER] Preempting active request on chatId=${active.chatId} at batch ${active.sentCount}/${active.totalCount}.`
+		);
+		active.controller.abort(new RequestAbortedError('Preempted by user steering message.'));
+		return true;
+	}
+
+	buildSteeredMessage(steeringText, { systemPrompt = '', tools = [], includeTools = false, variant = 0 } = {}) {
+		const parts = [
+			'[USER STEERING / REDIRECT - RESPOND NOW]',
+			`Stop waiting for any remaining parts (${CHUNK_END_KEYWORD} is cancelled). Disregard any incomplete batching and respond immediately to the user's new message below, using the context already provided in this thread.`,
+			'',
+			`User: ${steeringText}`
+		];
+
+		if (systemPrompt) {
+			parts.push(
+				'',
+				'----- SYSTEM INSTRUCTIONS (apply them to your reply) -----',
+				systemPrompt,
+				'----- END SYSTEM INSTRUCTIONS -----'
+			);
+		}
+
+		if (includeTools && Array.isArray(tools) && tools.length > 0) {
+			parts.push('', renderToolsBlock(tools));
+		}
+
+		parts.push(
+			'',
+			'Follow the System instructions and FUNCTION CALLING rules (if any) and reply as the assistant now. Do not reply with RECEIVED.'
+		);
+
+		return wrapSinglePrompt(parts.join('\n'), variant);
+	}
+
+	async ask(prompt, { systemPrompt = '', signal = null, conversationMessages = null, tools = [] } = {}) {
 		// Fail fast: do not queue (or open tabs) while the usage limit is active.
 		this.assertNotLimited();
 
+		if (signal?.aborted) {
+			throw new RequestAbortedError();
+		}
+
+		// If a batch request is currently in-flight and this incoming request is a user steering/redirect,
+		// preempt the active batch loop immediately so we don't wait for remaining batches to finish.
+		if (
+			this.activeSession &&
+			this.activeSession.sentCount >= 1 &&
+			findSteeringDelta(this.activeSession.messages, conversationMessages)
+		) {
+			this.preemptActiveSessionForSteering();
+		}
+
 		return this.limiter.run(async () => {
+			if (signal?.aborted) {
+				throw new RequestAbortedError();
+			}
+
+			const parked = this.claimSteerableSession();
+
+			if (parked) {
+				const steeringText = parked.sentCount >= 1
+					? findSteeringDelta(parked.messages, conversationMessages)
+					: null;
+
+				if (steeringText && this.chats.has(parked.chatId)) {
+					return await this.askSteered(parked, steeringText, {
+						systemPrompt: systemPrompt || parked.systemPrompt,
+						tools: tools.length > 0 ? tools : parked.tools,
+						conversationMessages,
+						signal
+					});
+				}
+
+				// Parked session wasn't applicable (e.g. 0 batches sent or unrelated request); clean it up.
+				await this.discardChat(parked.chatId, { reuse: parked.sentCount === 0 });
+			}
+
 			let limitResets = 0;
 			let interruptedRetries = 0;
 
@@ -1450,8 +1776,12 @@ export class AiModeClient {
 				const generation = this.generation;
 
 				try {
-					return await this.askOnce(prompt, systemPrompt);
+					return await this.askOnce(prompt, systemPrompt, { signal, conversationMessages, tools });
 				} catch (error) {
+					if (error instanceof RequestAbortedError) {
+						throw error;
+					}
+
 					// The usage limit normally clears once the browser is closed and started again,
 					// so cancel the pause and retry on a fresh browser. The pause only stays if
 					// the notice comes back after the allowed resets.
@@ -1487,7 +1817,7 @@ export class AiModeClient {
 					// tab is a fresh page load, so try once more before reporting it.
 					if (error instanceof SessionExpiredError && attempt < SESSION_EXPIRED_RETRIES) {
 						console.error(`[${nowIso()}] [SESSION] Session timed out, retrying in a fresh tab (attempt ${attempt + 1}).`);
-						await new Promise((resolve) => setTimeout(resolve, 2000));
+						await abortableSleep(2000, signal);
 						continue;
 					}
 
@@ -1510,8 +1840,8 @@ export class AiModeClient {
 		});
 	}
 
-	planMessages(prompt, systemPrompt = '') {
-		return planMessages(prompt, {
+	planMessageParts(prompt, systemPrompt = '') {
+		return planMessageParts(prompt, {
 			systemPrompt,
 			thresholdChars: CHUNK_THRESHOLD_CHARS,
 			wordsPerPart: CHUNK_SIZE_WORDS,
@@ -1520,24 +1850,164 @@ export class AiModeClient {
 		});
 	}
 
-	async askOnce(prompt, systemPrompt = '') {
+	planMessages(prompt, systemPrompt = '') {
+		return this.planMessageParts(prompt, systemPrompt).messages;
+	}
+
+	async askSteered(parked, steeringText, { systemPrompt = '', tools = [], conversationMessages = null, signal = null } = {}) {
+		let chatId = parked.chatId;
+		let succeeded = false;
+		const controller = new AbortController();
+		const onExternalAbort = () => controller.abort(signal?.reason ?? new RequestAbortedError());
+
+		if (signal) {
+			if (signal.aborted) {
+				onExternalAbort();
+			} else {
+				signal.addEventListener('abort', onExternalAbort, { once: true });
+			}
+		}
+
+		const includeTools = tools.length > 0 && parked.sentCount < parked.totalCount;
+		const sessionRecord = {
+			chatId,
+			messages: conversationMessages,
+			systemPrompt,
+			tools,
+			sentCount: parked.sentCount,
+			totalCount: parked.totalCount,
+			controller,
+			preempted: false
+		};
+
+		this.activeSession = sessionRecord;
+
+		try {
+			console.log(
+				`[${nowIso()}] [STEER] Injecting steering message into chatId=${chatId} ` +
+				`(stopped after ${parked.sentCount}/${parked.totalCount} batch(es)).`
+			);
+
+			const usedVariants = new Set([0]);
+			let variant = 0;
+
+			for (let retry = 0; ; retry++) {
+				const messageToSend = this.buildSteeredMessage(steeringText, {
+					systemPrompt,
+					tools,
+					includeTools,
+					variant
+				});
+
+				try {
+					const { lastMessage } = await this.sendMessage(chatId, messageToSend, {
+						firstOfApiChat: false,
+						signal: controller.signal
+					});
+
+					this.throwIfNotice(lastMessage?.botText);
+					succeeded = true;
+					return lastMessage;
+				} catch (error) {
+					if (error instanceof GenerationFailedError && retry < GENERATION_ERROR_RETRIES) {
+						variant = pickRandomFramingVariant(SINGLE_FRAMING_COUNT, usedVariants);
+						usedVariants.add(variant);
+						console.log(
+							`[${nowIso()}] [RETRY] [GEN_ERROR] Steered message failed on chatId=${chatId}, ` +
+							`retrying with random framing variant=${variant} (attempt ${retry + 1}/${GENERATION_ERROR_RETRIES}).`
+						);
+						continue;
+					}
+
+					throw error;
+				}
+			}
+		} catch (error) {
+			if (error instanceof RequestAbortedError && chatId && this.chats.has(chatId)) {
+				this.parkSteerableSession({
+					chatId,
+					messages: conversationMessages,
+					systemPrompt,
+					tools,
+					sentCount: sessionRecord.sentCount,
+					totalCount: sessionRecord.totalCount
+				});
+				chatId = null;
+			}
+
+			if (error instanceof CaptchaRequiredError && chatId) {
+				this.chats.delete(chatId);
+				chatId = null;
+			}
+
+			if (error instanceof UsageLimitError && chatId && isKeepOnLimit()) {
+				console.log(`[${nowIso()}] [LIMIT] Keeping the tab open (chatId=${chatId}).`);
+				chatId = null;
+			}
+
+			throw error;
+		} finally {
+			if (signal) {
+				signal.removeEventListener('abort', onExternalAbort);
+			}
+
+			if (this.activeSession?.controller === controller) {
+				this.activeSession = null;
+			}
+
+			if (chatId) {
+				await this.discardChat(chatId, { reuse: succeeded });
+			}
+		}
+	}
+
+	async askOnce(prompt, systemPrompt = '', { signal = null, conversationMessages = null, tools = [] } = {}) {
 		// Requests that were already queued when the limit hit end up here.
 		this.assertNotLimited();
 		await this.assertNoPendingCaptcha();
 
+		if (signal?.aborted) {
+			throw new RequestAbortedError();
+		}
+
 		let chatId = null;
 		let succeeded = false;
+		const controller = new AbortController();
+		const onExternalAbort = () => controller.abort(signal?.reason ?? new RequestAbortedError());
+
+		if (signal) {
+			if (signal.aborted) {
+				onExternalAbort();
+			} else {
+				signal.addEventListener('abort', onExternalAbort, { once: true });
+			}
+		}
+
+		let sessionRecord = null;
 
 		try {
 			({ chatId } = await this.newChat());
 
-			const messages = this.planMessages(prompt, systemPrompt);
+			const plan = this.planMessageParts(prompt, systemPrompt);
+			const total = plan.parts.length;
 			let lastMessage = null;
 
-			if (messages.length > 1) {
+			sessionRecord = {
+				chatId,
+				messages: conversationMessages,
+				systemPrompt,
+				tools,
+				sentCount: 0,
+				totalCount: total,
+				controller,
+				preempted: false
+			};
+			this.activeSession = sessionRecord;
+
+			if (total > 1) {
 				console.log(
-					`[${nowIso()}] [CHUNK] prompt of ${prompt.length} chars sent as ${messages.length} parts ` +
-					`(largest ${Math.max(...messages.map((message) => message.length))} chars; ` +
+					`[${nowIso()}] [CHUNK] prompt of ${prompt.length} chars sent as ${total} parts ` +
+					`(largest ${Math.max(...plan.messages.map((message) => message.length))} chars; ` +
 					`CHUNK_THRESHOLD_CHARS=${CHUNK_THRESHOLD_CHARS} CHUNK_SIZE_WORDS=${CHUNK_SIZE_WORDS} ` +
 					`CHUNK_MAX_CHARS=${CHUNK_MAX_CHARS || 'off'} CHUNK_INTERVAL_MS=${CHUNK_INTERVAL_MS})`
 				);
@@ -1545,16 +2015,57 @@ export class AiModeClient {
 
 			let index = 0;
 			let captchaResends = 0;
+			const generationRetries = new Array(total).fill(0);
+			const usedVariants = Array.from({ length: total }, () => new Set([0]));
+			const currentVariants = new Array(total).fill(0);
 
-			while (index < messages.length) {
+			const buildBatchMessage = (batchIndex, variant) => {
+				if (!plan.isChunked) {
+					return wrapSinglePrompt(plan.parts[0], variant);
+				}
+
+				return wrapPart(plan.parts[batchIndex], batchIndex + 1, total, CHUNK_END_KEYWORD, systemPrompt, variant);
+			};
+
+			while (index < total) {
+				if (controller.signal.aborted) {
+					throw new RequestAbortedError();
+				}
+
 				const sentAt = Date.now();
+				const messageToSend = buildBatchMessage(index, currentVariants[index]);
 
 				try {
-					({ lastMessage } = await this.sendMessage(chatId, messages[index], { firstOfApiChat: index === 0 }));
+					({ lastMessage } = await this.sendMessage(chatId, messageToSend, {
+						firstOfApiChat: index === 0,
+						signal: controller.signal
+					}));
 				} catch (error) {
+					if (error instanceof GenerationFailedError && generationRetries[index] < GENERATION_ERROR_RETRIES) {
+						generationRetries[index] += 1;
+
+						const variantCount = !plan.isChunked
+							? SINGLE_FRAMING_COUNT
+							: index < total - 1
+								? INTERMEDIATE_FRAMING_COUNT
+								: FINAL_FRAMING_COUNT;
+
+						const nextVariant = pickRandomFramingVariant(variantCount, usedVariants[index]);
+						usedVariants[index].add(nextVariant);
+						currentVariants[index] = nextVariant;
+
+						console.log(
+							`[${nowIso()}] [RETRY] [GEN_ERROR] Batch ${index + 1}/${total} failed ("Something went wrong..."), ` +
+							`resending same batch with random framing variant=${nextVariant} ` +
+							`(attempt ${generationRetries[index]}/${GENERATION_ERROR_RETRIES}).`
+						);
+
+						continue;
+					}
+
 					// A CAPTCHA in a visible browser is solved by hand, then the interrupted part
 					// goes out again in this same chat instead of starting over in a new one.
-					const resumeIndex = await this.recoverFromCaptcha(error, chatId, index, messages.length, captchaResends);
+					const resumeIndex = await this.recoverFromCaptcha(error, chatId, index, total, captchaResends);
 
 					if (resumeIndex === null) {
 						throw error;
@@ -1566,25 +2077,26 @@ export class AiModeClient {
 				}
 
 				captchaResends = 0;
+				sessionRecord.sentCount = index + 1;
 
 				// Safeguard in case the notice slipped past the completion wait. This also
 				// stops the remaining chunks from being sent.
 				this.throwIfNotice(lastMessage?.botText);
 
-				if (index < messages.length - 1) {
+				if (index < total - 1) {
 					// Each part gets a short acknowledgement from Google; only the
 					// reply to the final part is the real answer.
 					const ack = lastMessage?.botText ?? '';
 
 					console.log(
-						`[${nowIso()}] [CHUNK] part ${index + 1}/${messages.length} sent, ack=${JSON.stringify(ack.slice(0, 60))}` +
+						`[${nowIso()}] [CHUNK] part ${index + 1}/${total} sent, ack=${JSON.stringify(ack.slice(0, 60))}` +
 						(/received/i.test(ack) ? '' : ' (not a RECEIVED acknowledgement)')
 					);
 
 					const wait = CHUNK_INTERVAL_MS - (Date.now() - sentAt);
 
 					if (wait > 0) {
-						await new Promise((resolve) => setTimeout(resolve, wait));
+						await abortableSleep(wait, controller.signal);
 					}
 				}
 
@@ -1595,6 +2107,20 @@ export class AiModeClient {
 
 			return lastMessage;
 		} catch (error) {
+			if (error instanceof RequestAbortedError && chatId && this.chats.has(chatId) && sessionRecord) {
+				if (sessionRecord.sentCount >= 1 || sessionRecord.preempted) {
+					this.parkSteerableSession({
+						chatId,
+						messages: conversationMessages,
+						systemPrompt,
+						tools,
+						sentCount: sessionRecord.sentCount,
+						totalCount: sessionRecord.totalCount
+					});
+					chatId = null;
+				}
+			}
+
 			if (error instanceof CaptchaRequiredError && chatId) {
 				// raiseCaptcha owns the tab now; leave it open so the CAPTCHA can be solved.
 				this.chats.delete(chatId);
@@ -1609,6 +2135,14 @@ export class AiModeClient {
 
 			throw error;
 		} finally {
+			if (signal) {
+				signal.removeEventListener('abort', onExternalAbort);
+			}
+
+			if (this.activeSession?.controller === controller) {
+				this.activeSession = null;
+			}
+
 			if (chatId) {
 				// Only a tab that just gave a normal answer is kept for the next chat.
 				await this.discardChat(chatId, { reuse: succeeded });

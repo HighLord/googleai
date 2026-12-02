@@ -112,6 +112,8 @@ export const ENV_DEFINITIONS = [
     description: 'Optional character cap per chunk. 0 means only CHUNK_SIZE_WORDS applies.' },
   { key: 'CHUNK_END_KEYWORD', group: 'Long prompts', type: 'string', default: '<<END_OF_MESSAGE>>',
     description: 'Keyword that ends the final chunk.' },
+  { key: 'STEER_HANDOFF_TTL_MS', group: 'Long prompts', type: 'int', default: '15000',
+    description: 'How long an interrupted mid-batch chat tab stays open for an immediate steering message.' },
 
   { key: 'MAX_TOOL_RESULT_CHARS', group: 'Tools and streaming', type: 'int', min: 1, default: '12000',
     description: 'Tool results longer than this are truncated before being sent to Google.' },
@@ -143,7 +145,11 @@ export const ENV_DEFINITIONS = [
   { key: 'CAPTCHA_SOLVE_TIMEOUT_MS', group: 'Google notices', type: 'int', default: '300000',
     description: 'With a visible browser, how long to wait for a CAPTCHA to be solved by hand before giving up on the request.' },
   { key: 'CAPTCHA_RESEND_ATTEMPTS', group: 'Google notices', type: 'int', default: '3',
-    description: 'How many times a message interrupted by a CAPTCHA is sent again in the same chat.' }
+    description: 'How many times a message interrupted by a CAPTCHA is sent again in the same chat.' },
+  { key: 'GENERATION_ERROR_PATTERN', group: 'Google notices', type: 'regex', default: "something went wrong.{0,80}(?:ai response wasn'?t generated|wasn'?t generated)",
+    description: 'Regular expression matching Google\'s "Something went wrong and an AI response wasn\'t generated." error.' },
+  { key: 'GENERATION_ERROR_RETRIES', group: 'Google notices', type: 'int', default: '4',
+    description: 'How many times a failed batch is resent in the same chat with a random prompt framing.' }
 ];
 
 const DEFINITIONS_BY_KEY = new Map(ENV_DEFINITIONS.map((definition) => [definition.key, definition]));
