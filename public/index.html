@@ -1621,15 +1621,19 @@
         const id = `env-${variable.key}`;
         let control;
 
-        if (variable.type === 'bool') {
-          const options = [['', `Default (${variable.default})`], ['true', 'true'], ['false', 'false']];
+        const isBoolControl = variable.type === 'bool' || /^(true|false)$/i.test(String(variable.value || '').trim());
+
+        if (isBoolControl) {
+          const defaultLabel = variable.custom ? 'Not set (remove)' : `Default (${variable.default})`;
+          const options = [['', defaultLabel], ['true', 'true'], ['false', 'false']];
+          const currentVal = String(variable.value || '').trim().toLowerCase();
 
           // A value written by hand in another case (FALSE) must stay selectable.
           if (variable.value && !['true', 'false'].includes(variable.value)) options.push([variable.value, variable.value]);
 
           control = el('select', { id, class: 'env-input' },
             options.map(([value, label]) => el('option', { value }, label)));
-          control.value = variable.value;
+          control.value = ['true', 'false'].includes(currentVal) ? currentVal : variable.value;
         } else {
           let placeholder = variable.default ? `Default: ${variable.default}` : 'Not set';
 
