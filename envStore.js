@@ -159,6 +159,7 @@ const DEFINITIONS_BY_KEY = new Map(ENV_DEFINITIONS.map((definition) => [definiti
 const STARTUP_VALUES = new Map(ENV_DEFINITIONS.map((definition) => [definition.key, process.env[definition.key] ?? '']));
 
 const ASSIGNMENT_PATTERN = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=(.*)$/;
+const VALID_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const QUOTED_VALUE_PATTERN = /^(?:'([^']*)'|"((?:\\"|[^"])*)"|`([^`]*)`)/;
 const HOST_PATTERN = /^[A-Za-z0-9._:\-[\]]+$/;
 const OFFSETS_PATTERN = /^\s*[A-Za-z]+\s*=\s*-?\d+\s*(?:,\s*[A-Za-z]+\s*=\s*-?\d+\s*)*$/;
@@ -424,12 +425,35 @@ export class EnvStore {
         min: definition.min,
         max: definition.max,
         secret: isSecret,
+        custom: false,
         isSet: savedValue !== '',
         // Secrets are write-only: the value never leaves the server.
         value: isSecret ? '' : savedValue,
         restartRequired: comparable(definition, savedValue) !== comparable(definition, runningValue)
       };
     });
+
+    // Include any custom variables present in .env that are not in ENV_DEFINITIONS.
+    for (const [key, savedValue] of saved) {
+      if (DEFINITIONS_BY_KEY.has(key)) {
+        continue;
+      }
+
+      const runningValue = process.env[key] ?? '';
+
+      variables.push({
+        key,
+        group: 'Custom',
+        type: 'string',
+        description: 'Custom variable from .env.',
+        default: '',
+        secret: false,
+        custom: true,
+        isSet: savedValue !== '',
+        value: savedValue,
+        restartRequired: savedValue.trim() !== String(runningValue).trim()
+      });
+    }
 
     return {
       file: path.basename(this.filePath),
@@ -450,11 +474,11 @@ export class EnvStore {
     const plan = new Map();
 
     for (const [key, rawValue] of Object.entries(changes)) {
-      const definition = DEFINITIONS_BY_KEY.get(key);
-
-      if (!definition) {
-        throw new EnvValidationError(`${key}: this variable cannot be edited here`);
+      if (!VALID_KEY_PATTERN.test(key)) {
+        throw new EnvValidationError(`${key}: invalid variable name (use letters, digits, underscores, dots, or hyphens)`);
       }
+
+      const definition = DEFINITIONS_BY_KEY.get(key) ?? { key, type: 'string' };
 
       if (rawValue === null || (typeof rawValue === 'string' && rawValue.trim() === '')) {
         plan.set(key, null);
@@ -465,9 +489,14 @@ export class EnvStore {
     }
 
     const run = this.queue.then(async () => {
-      const { text } = await this.readText();
+      const { text, exists } = await this.readText();
+      const nextText = applyChanges(text, plan);
 
-      await this.persist(applyChanges(text, plan));
+      if (!exists) {
+        await this.createWithoutOverwrite(nextText, plan);
+      } else {
+        await this.persist(nextText);
+      }
 
       return this.read();
     });
@@ -475,6 +504,22 @@ export class EnvStore {
     this.queue = run.catch(() => {});
 
     return run;
+  }
+
+  async createWithoutOverwrite(text, plan) {
+    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+
+    try {
+      // 'wx' fails with EEXIST if .env was created concurrently, preventing any overwrite.
+      await fs.writeFile(this.filePath, text, { encoding: 'utf8', flag: 'wx' });
+    } catch (error) {
+      if (error.code !== 'EEXIST') {
+        throw error;
+      }
+
+      const existing = await fs.readFile(this.filePath, 'utf8');
+      await this.persist(applyChanges(existing, plan));
+    }
   }
 
   async persist(text) {

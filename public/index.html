@@ -582,12 +582,28 @@
               <button class="btn primary" id="env-restart-btn" type="button">Restart server</button>
             </div>
 
+            <section class="env-group" aria-label="Add custom variable">
+              <h3 class="group-title">Add variable to .env</h3>
+              <div class="env-row">
+                <div class="env-meta">
+                  <label class="env-key" for="env-add-key">New variable</label>
+                  <p class="env-desc">Add a new <code>KEY=value</code> entry to <code>.env</code> (creates <code>.env</code> if missing without overwriting existing entries).</p>
+                </div>
+                <div class="env-control">
+                  <input class="env-input" id="env-add-key" type="text" placeholder="VARIABLE_NAME" autocomplete="off" spellcheck="false" />
+                  <input class="env-input" id="env-add-value" type="text" placeholder="Value" autocomplete="off" spellcheck="false" />
+                  <button class="btn primary" id="env-add-btn" type="button">Add</button>
+                </div>
+              </div>
+            </section>
+
             <div id="env-groups"></div>
           </div>
 
           <div class="savebar">
             <div class="savebar-inner">
               <span class="state" id="env-state" role="status"></span>
+              <button class="btn ghost" id="env-reload" type="button">Reload .env</button>
               <button class="btn ghost" id="env-discard" type="button">Discard changes</button>
               <button class="btn primary" id="env-save" type="button">Save to .env</button>
             </div>
@@ -998,6 +1014,10 @@
         discard: $('#discard'),
         settingsError: $('#settings-error'),
         envGroups: $('#env-groups'),
+        envAddKey: $('#env-add-key'),
+        envAddValue: $('#env-add-value'),
+        envAddBtn: $('#env-add-btn'),
+        envReload: $('#env-reload'),
         envError: $('#env-error'),
         envState: $('#env-state'),
         envSave: $('#env-save'),
@@ -1641,7 +1661,7 @@
 
             updateEnvUi();
           }
-        }, variable.secret ? 'Remove' : 'Use default');
+        }, variable.secret || variable.custom ? 'Remove' : 'Use default');
 
         control.addEventListener('input', () => {
           envRemovedSecrets.delete(variable.key);
@@ -1760,6 +1780,49 @@
         }
 
         renderEnv();
+      }
+
+      async function addCustomEnvVar() {
+        const key = refs.envAddKey.value.trim();
+        const value = refs.envAddValue.value.trim();
+
+        if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) {
+          state.envError = 'Variable name must start with a letter or _ and contain only letters, digits, _, ., or -.';
+          updateEnvUi();
+          refs.envAddKey.focus();
+          return;
+        }
+
+        if (!value) {
+          state.envError = `${key}: enter a value to add.`;
+          updateEnvUi();
+          refs.envAddValue.focus();
+          return;
+        }
+
+        const existing = (state.env?.variables ?? []).find((v) => v.key === key && (v.isSet || !v.custom));
+        if (existing && existing.isSet) {
+          state.envError = `${key} is already set in .env — edit it in the list below instead.`;
+          updateEnvUi();
+          return;
+        }
+
+        state.envSaving = true;
+        state.envError = '';
+        updateEnvUi();
+
+        try {
+          state.env = await api('/env', { method: 'PUT', body: { values: { [key]: value } } });
+          refs.envAddKey.value = '';
+          refs.envAddValue.value = '';
+          renderEnv();
+          toast(`Added ${key} to .env.`);
+        } catch (error) {
+          state.envError = `Couldn't add ${key}: ${error.message}`;
+        } finally {
+          state.envSaving = false;
+          updateEnvUi();
+        }
       }
 
       async function saveEnv() {
@@ -2002,7 +2065,18 @@
       refs.discard.addEventListener('click', fillSettingsForm);
       refs.envSave.addEventListener('click', saveEnv);
       refs.envDiscard.addEventListener('click', renderEnv);
+      refs.envReload.addEventListener('click', () => loadEnv({ force: true }));
+      refs.envAddBtn.addEventListener('click', addCustomEnvVar);
+      refs.envAddValue.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          addCustomEnvVar();
+        }
+      });
       refs.envRestartBtn.addEventListener('click', restartServer);
+      window.addEventListener('focus', () => {
+        if (state.view === 'environment') loadEnv();
+      });
 
       document.addEventListener('keydown', (event) => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && state.view === 'settings') {
