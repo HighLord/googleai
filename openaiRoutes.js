@@ -250,14 +250,13 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function sendStream(req, res, { id, created, model, content, toolCalls = [], usage }) {
-  let clientGone = false;
-  const markGone = () => {
-    clientGone = true;
-  };
+// Keeps the client's stale-stream watchdog quiet while Google is working. 0 turns it off.
+const STREAM_HEARTBEAT_MS = readNonNegativeInt(process.env.STREAM_HEARTBEAT_MS, 20000);
 
-  // 'close' on the response fires when the client disconnects mid-stream.
-  res.on('close', markGone);
+// Opens the SSE response straight away. Until finish() or fail(), no finish_reason is
+// sent, so the client knows the reply is not complete.
+function openStream(res, { id, created, model }) {
+  const isOpen = () => !res.writableEnded && !res.destroyed;
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -269,98 +268,140 @@ async function sendStream(req, res, { id, created, model, content, toolCalls = [
   res.flushHeaders?.();
 
   const write = async (payload) => {
-    if (clientGone || res.writableEnded) {
+    if (!isOpen()) {
       return;
     }
 
     if (!res.write(payload)) {
       // Respect backpressure instead of queueing the whole answer in memory.
       await new Promise((resolve) => {
-        res.once('drain', resolve);
-        res.once('close', resolve);
+        const done = () => {
+          res.off('drain', done);
+          res.off('close', done);
+          resolve();
+        };
+
+        res.once('drain', done);
+        res.once('close', done);
       });
     }
   };
 
-  const writeChunk = (delta, finishReason, extra = {}) =>
-    write(
-      `data: ${JSON.stringify({
-        id,
-        object: 'chat.completion.chunk',
-        created,
-        model,
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
-        ...extra
-      })}\n\n`
-    );
+  const chunkPayload = (delta, finishReason) =>
+    `data: ${JSON.stringify({
+      id,
+      object: 'chat.completion.chunk',
+      created,
+      model,
+      choices: [{ index: 0, delta, finish_reason: finishReason }]
+    })}\n\n`;
 
-  try {
-    await writeChunk({ role: 'assistant', content: '' }, null);
+  const writeChunk = (delta, finishReason) => write(chunkPayload(delta, finishReason));
 
-    const chunks = splitIntoStreamChunks(content ?? '', STREAM_WORDS_PER_CHUNK);
-    // Shrink the pause for very long answers so the total stays bounded.
-    const delayMs = chunks.length > 0
-      ? Math.min(STREAM_CHUNK_DELAY_MS, STREAM_MAX_DURATION_MS / chunks.length)
-      : 0;
+  writeChunk({ role: 'assistant', content: '' }, null);
 
-    for (const chunk of chunks) {
-      if (clientGone) {
-        return;
+  // An empty delta rather than an SSE comment: SDK parsers drop comments.
+  const heartbeat = STREAM_HEARTBEAT_MS > 0
+    ? setInterval(() => {
+      if (isOpen() && !res.writableNeedDrain) {
+        res.write(chunkPayload({ content: '' }, null));
       }
+    }, STREAM_HEARTBEAT_MS)
+    : null;
+  const stopHeartbeat = () => clearInterval(heartbeat);
 
-      await writeChunk({ content: chunk }, null);
+  res.once('close', stopHeartbeat);
 
-      if (delayMs > 0) {
-        await sleep(delayMs);
-      }
-    }
-
-    // Tool calls follow the OpenAI streaming shape: a header delta with the id
-    // and name, then the JSON arguments in slices.
-    for (const [index, call] of toolCalls.entries()) {
-      if (clientGone) {
-        return;
-      }
-
-      await writeChunk(
-        {
-          tool_calls: [
-            { index, id: call.id, type: 'function', function: { name: call.function.name, arguments: '' } }
-          ]
-        },
-        null
-      );
-
-      const args = call.function.arguments;
-
-      for (let offset = 0; offset < args.length; offset += STREAM_ARGUMENT_SLICE) {
-        await writeChunk(
-          { tool_calls: [{ index, function: { arguments: args.slice(offset, offset + STREAM_ARGUMENT_SLICE) } }] },
-          null
-        );
-      }
-    }
-
-    await writeChunk({}, toolCalls.length > 0 ? 'tool_calls' : 'stop');
-
-    if (usage) {
-      // OpenAI sends usage as a final chunk with empty choices when the client
-      // asks for it via stream_options.include_usage.
-      await write(
-        `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`
-      );
-    }
-
-    await write('data: [DONE]\n\n');
-  } catch (error) {
-    console.error(`[${new Date().toISOString()}] [OPENAI_STREAM] ${error.stack || error.message}`);
-  } finally {
-    res.off('close', markGone);
+  const end = () => {
+    stopHeartbeat();
 
     if (!res.writableEnded) {
       res.end();
     }
-  }
+  };
+
+  return {
+    interim: (text) => writeChunk({ content: text }, null),
+
+    // The HTTP status is already 200, so the error travels inside the stream.
+    // OpenAI SDKs raise an exception when they read a data event with "error".
+    async fail(error) {
+      if (!(error instanceof RequestAbortedError)) {
+        const { message, type, code, extra } = describeError(error);
+
+        console.error(`[${new Date().toISOString()}] [OPENAI_STREAM] ${code}: ${message}`);
+        await write(`data: ${JSON.stringify({ error: { message, type, param: null, code, ...extra } })}\n\n`);
+      }
+
+      end();
+    },
+
+    async finish({ content, toolCalls = [], usage }) {
+      stopHeartbeat();
+
+      try {
+        const chunks = splitIntoStreamChunks(content ?? '', STREAM_WORDS_PER_CHUNK);
+        // Shrink the pause for very long answers so the total stays bounded.
+        const delayMs = chunks.length > 0
+          ? Math.min(STREAM_CHUNK_DELAY_MS, STREAM_MAX_DURATION_MS / chunks.length)
+          : 0;
+
+        for (const chunk of chunks) {
+          if (!isOpen()) {
+            return;
+          }
+
+          await writeChunk({ content: chunk }, null);
+
+          if (delayMs > 0) {
+            await sleep(delayMs);
+          }
+        }
+
+        // Tool calls follow the OpenAI streaming shape: a header delta with the id
+        // and name, then the JSON arguments in slices.
+        for (const [index, call] of toolCalls.entries()) {
+          if (!isOpen()) {
+            return;
+          }
+
+          await writeChunk(
+            {
+              tool_calls: [
+                { index, id: call.id, type: 'function', function: { name: call.function.name, arguments: '' } }
+              ]
+            },
+            null
+          );
+
+          const args = call.function.arguments;
+
+          for (let offset = 0; offset < args.length; offset += STREAM_ARGUMENT_SLICE) {
+            await writeChunk(
+              { tool_calls: [{ index, function: { arguments: args.slice(offset, offset + STREAM_ARGUMENT_SLICE) } }] },
+              null
+            );
+          }
+        }
+
+        await writeChunk({}, toolCalls.length > 0 ? 'tool_calls' : 'stop');
+
+        if (usage) {
+          // OpenAI sends usage as a final chunk with empty choices when the client
+          // asks for it via stream_options.include_usage.
+          await write(
+            `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`
+          );
+        }
+
+        await write('data: [DONE]\n\n');
+      } catch (error) {
+        console.error(`[${new Date().toISOString()}] [OPENAI_STREAM] ${error.stack || error.message}`);
+      } finally {
+        end();
+      }
+    }
+  };
 }
 
 // Asks Google, retrying once when it answers with its search fallback. Throws EmptyAnswerError
@@ -396,8 +437,58 @@ export async function askGoogle(client, prompt, systemPrompt = '', options = {})
   return rawAnswer;
 }
 
+function describeError(error) {
+  const make = (status, type, code, message = error.message, extra = {}) => ({ status, type, code, message, extra });
+
+  if (error instanceof InvalidRequestError) {
+    return make(400, 'invalid_request_error', 'invalid_request');
+  }
+
+  if (error instanceof QueueFullError) {
+    return make(429, 'rate_limit_error', 'queue_full');
+  }
+
+  if (error instanceof UsageLimitError) {
+    return make(429, 'rate_limit_error', 'usage_limit_reached', error.message, {
+      retry_after_seconds: error.retryAfterSeconds()
+    });
+  }
+
+  if (error instanceof SessionExpiredError) {
+    return make(503, 'server_error', 'session_expired', error.message, { retry_after_seconds: 30 });
+  }
+
+  if (error instanceof CaptchaRequiredError) {
+    return make(503, 'server_error', 'captcha_required');
+  }
+
+  if (error instanceof MessageTooLongError) {
+    // Worded like OpenAI's context overflow error so clients that recognise it
+    // can shorten or compact the conversation and send it again.
+    return make(
+      400,
+      'invalid_request_error',
+      'context_length_exceeded',
+      "This model's maximum context length was exceeded: Google AI Mode rejected the message as too long. Shorten the conversation and send it again."
+    );
+  }
+
+  if (error instanceof CompletionTimeoutError) {
+    return make(504, 'server_error', 'timeout');
+  }
+
+  if (error instanceof EmptyAnswerError) {
+    return make(502, 'server_error', 'empty_answer');
+  }
+
+  if (error instanceof GenerationFailedError) {
+    return make(502, 'server_error', 'generation_failed');
+  }
+
+  return make(500, 'server_error', 'internal_error');
+}
+
 function handleError(res, error) {
-  // Once a stream has started the status line is gone; just close the connection.
   if (res.headersSent) {
     if (!res.writableEnded) {
       res.end();
@@ -414,14 +505,7 @@ function handleError(res, error) {
     return undefined;
   }
 
-  if (error instanceof InvalidRequestError) {
-    return sendError(res, 400, error.message, 'invalid_request_error', 'invalid_request');
-  }
-
-  if (error instanceof QueueFullError) {
-    return sendError(res, 429, error.message, 'rate_limit_error', 'queue_full');
-  }
-
+  // These two carry extra headers and fields.
   if (error instanceof UsageLimitError) {
     return sendUsageLimitError(res, error);
   }
@@ -430,37 +514,13 @@ function handleError(res, error) {
     return sendSessionExpiredError(res, error);
   }
 
-  if (error instanceof CaptchaRequiredError) {
-    return sendError(res, 503, error.message, 'server_error', 'captcha_required');
+  const { status, message, type, code } = describeError(error);
+
+  if (code === 'internal_error') {
+    console.error(`[${new Date().toISOString()}] [OPENAI_ROUTE] ${error.stack || error.message}`);
   }
 
-  if (error instanceof MessageTooLongError) {
-    // Worded like OpenAI's context overflow error so clients that recognise it
-    // can shorten or compact the conversation and send it again.
-    return sendError(
-      res,
-      400,
-      "This model's maximum context length was exceeded: Google AI Mode rejected the message as too long. Shorten the conversation and send it again.",
-      'invalid_request_error',
-      'context_length_exceeded'
-    );
-  }
-
-  if (error instanceof CompletionTimeoutError) {
-    return sendError(res, 504, error.message, 'server_error', 'timeout');
-  }
-
-  if (error instanceof EmptyAnswerError) {
-    return sendError(res, 502, error.message, 'server_error', 'empty_answer');
-  }
-
-  if (error instanceof GenerationFailedError) {
-    return sendError(res, 502, error.message, 'server_error', 'generation_failed');
-  }
-
-  console.error(`[${new Date().toISOString()}] [OPENAI_ROUTE] ${error.stack || error.message}`);
-
-  return sendError(res, 500, error.message, 'server_error', 'internal_error');
+  return sendError(res, status, message, type, code);
 }
 
 export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_NAME, getApiSettings }) {
@@ -502,6 +562,8 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
 
     res.on('close', onClientClose);
 
+    let stream = null;
+
     try {
       const body = req.body ?? {};
       const tools = body.tool_choice === 'none' ? [] : normalizeTools(body.tools, body.functions);
@@ -513,10 +575,21 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
         ` mode=${apiSettings?.mode ?? '-'} applied=${Boolean(systemPrompt)}`
       );
 
+      const id = `chatcmpl-${crypto.randomUUID()}`;
+      const created = Math.floor(Date.now() / 1000);
+      const model = typeof body.model === 'string' && body.model ? body.model : modelName;
+
+      if (body.stream === true) {
+        // Checked first so an active usage limit still returns a real 429.
+        client.assertNotLimited?.();
+        stream = openStream(res, { id, created, model });
+      }
+
       const rawAnswer = await askGoogle(client, prompt, systemPrompt, {
         signal: abortController.signal,
         conversationMessages: body.messages,
-        tools
+        tools,
+        onInterim: stream?.interim
       });
 
       let answer = rawAnswer;
@@ -553,17 +626,10 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
         total_tokens: promptTokens + completionTokens
       };
 
-      const completion = {
-        id: `chatcmpl-${crypto.randomUUID()}`,
-        created: Math.floor(Date.now() / 1000),
-        model: typeof body.model === 'string' && body.model ? body.model : modelName,
-        content: answer,
-        toolCalls
-      };
-
-      if (body.stream === true) {
-        return await sendStream(req, res, {
-          ...completion,
+      if (stream) {
+        return await stream.finish({
+          content: answer,
+          toolCalls,
           usage: body.stream_options?.include_usage === true ? usage : null
         });
       }
@@ -575,10 +641,10 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
       }
 
       return res.json({
-        id: completion.id,
+        id,
         object: 'chat.completion',
-        created: completion.created,
-        model: completion.model,
+        created,
+        model,
         choices: [
           {
             index: 0,
@@ -589,7 +655,7 @@ export function createOpenAiRouter({ client, apiKey, modelName = DEFAULT_MODEL_N
         usage
       });
     } catch (error) {
-      return handleError(res, error);
+      return stream ? await stream.fail(error) : handleError(res, error);
     } finally {
       res.off('close', onClientClose);
     }

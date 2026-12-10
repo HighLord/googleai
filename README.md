@@ -396,6 +396,9 @@ Set these in `.env` (or on the Environment page). Unset variables use the defaul
 | `STREAM_CHUNK_DELAY_MS` | `15` | Pause between simulated stream chunks |
 | `STREAM_WORDS_PER_CHUNK` | `1` | Words per simulated stream chunk |
 | `STREAM_MAX_DURATION_MS` | `8000` | Upper bound for a whole simulated stream |
+| `STREAM_HEARTBEAT_MS` | `20000` | Empty chunk interval while Google is working (`0` = off) |
+
+With `stream: true` on `/v1/chat/completions`, headers are sent at once, so later errors arrive as an `error` event inside the stream instead of an HTTP status. In chunked requests, text Google writes after `RECEIVED i/n` is streamed immediately. Once that has happened, a reply (a strict continuation, as described under *Steering and request order*) does **not** pause the batch: it is added to the next part, and the batch is kept alive for `STEER_HANDOFF_TTL_MS` after the client disconnects.
 
 ### Google notices
 

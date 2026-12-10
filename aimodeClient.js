@@ -14,6 +14,7 @@ import {
 	SINGLE_FRAMING_COUNT
 } from './promptChunker.js';
 import { renderToolsBlock } from './toolBridge.js';
+import { BatchJob, extractInterimText, renderNotes, stripHermesWrapper } from './batchSteering.js';
 import { UsageLimitError, SessionExpiredError, isLimitText, isSessionExpiredText } from './usageLimit.js';
 
 export { UsageLimitError, SessionExpiredError };
@@ -136,6 +137,15 @@ const GENERATION_ERROR_RETRIES = readMsEnv('GENERATION_ERROR_RETRIES', 5);
 const GENERATION_ERROR_FINAL_RETRIES = readMsEnv('GENERATION_ERROR_FINAL_RETRIES', 10);
 // How long an interrupted mid-batch chat tab is kept open waiting for a steering request.
 const STEER_HANDOFF_TTL_MS = readMsEnv('STEER_HANDOFF_TTL_MS', 15000);
+// Steering protocol. A steering request never aborts the chunk that is in flight: it asks the
+// running request to pause, and the pause happens as soon as that chunk has been acknowledged.
+// Only if the chunk takes longer than this is it cancelled (last resort).
+const STEER_PAUSE_MAX_MS = readMsEnv('STEER_PAUSE_MAX_MS', 25000);
+// STEER_ENABLED=false turns steering off: every request then simply waits in line.
+const isSteeringEnabled = () => String(process.env.STEER_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+// What the client of a paused request receives. It is a normal, successful reply (not a 499),
+// because the newer steering request carries the real answer.
+const SUPERSEDED_REPLY_TEXT = 'This request was superseded by a newer message in the same conversation.';
 
 function readMsEnv(name, fallback) {
 	const parsed = Number.parseInt(process.env[name] ?? '', 10);
@@ -293,6 +303,97 @@ export function findSteeringDelta(prevMessages, nextMessages) {
 	}
 
 	return null;
+}
+
+function normalizeForCompare(text) {
+	return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function toolSignature(tools) {
+	if (!Array.isArray(tools)) {
+		return '';
+	}
+
+	return tools
+		.map((tool) => tool?.name ?? tool?.function?.name ?? '')
+		.filter(Boolean)
+		.sort()
+		.join(',');
+}
+
+/**
+ * Strict steering: nextMessages must be prevMessages unchanged, followed by at least one new
+ * message, the last of them from the user. Returns the new user text, or null when the two
+ * requests are not the same conversation (a sub-agent, a side call, a retry, a compacted history).
+ */
+export function findStrictSteeringDelta(prevMessages, nextMessages) {
+	if (!Array.isArray(prevMessages) || !Array.isArray(nextMessages)) {
+		return null;
+	}
+
+	if (prevMessages.length === 0 || nextMessages.length <= prevMessages.length) {
+		return null;
+	}
+
+	for (let index = 0; index < prevMessages.length; index += 1) {
+		const previous = prevMessages[index];
+		const next = nextMessages[index];
+
+		if (
+			previous?.role !== next?.role ||
+			normalizeForCompare(extractMessageText(previous?.content)) !==
+				normalizeForCompare(extractMessageText(next?.content))
+		) {
+			return null;
+		}
+	}
+
+	const trailing = nextMessages.slice(prevMessages.length);
+
+	if (trailing.at(-1)?.role !== 'user') {
+		return null;
+	}
+
+	const userTexts = trailing
+		.filter((message) => message?.role === 'user')
+		.map((message) => extractMessageText(message.content))
+		.filter(Boolean);
+
+	return userTexts.length > 0 ? userTexts.join('\n\n') : null;
+}
+
+/**
+ * The request protocol. An incoming request may pause the running chunked request only when it is
+ * a strict continuation of that same conversation (same saved system prompt, same tools, same
+ * history plus a new user message). Everything else waits in line and never touches the running one.
+ * Returns { steer, reason } so the terminal always says why a request was or was not treated as steering.
+ */
+export function classifySteeringRequest(active, { messages = null, systemPrompt = '', tools = [] } = {}) {
+	if (!active) {
+		return { steer: false, reason: 'no request is running' };
+	}
+
+	if (active.steered) {
+		return { steer: false, reason: 'the running request is already a steering reply' };
+	}
+
+	if (!(active.totalCount > 1)) {
+		return { steer: false, reason: 'the running request is not chunked' };
+	}
+
+	if ((systemPrompt || '') !== (active.systemPrompt || '')) {
+		return { steer: false, reason: 'different saved system prompt' };
+	}
+
+	if (toolSignature(tools) !== toolSignature(active.tools)) {
+		return { steer: false, reason: 'different tool set (side call or sub-agent)' };
+	}
+
+	if (!findStrictSteeringDelta(active.messages, messages)) {
+		return { steer: false, reason: 'not a strict continuation of the running conversation' };
+	}
+
+	return { steer: true, reason: 'same conversation plus a new user message' };
 }
 
 function nowIso() {
@@ -864,6 +965,9 @@ export class AiModeClient {
 		// Active mid-batch API session and parked handoff session for immediate user steering.
 		this.activeSession = null;
 		this.steerableSession = null;
+		// Numbers every ask() call, so a paused chat is handed to the steering request it was paused for.
+		this.requestSeq = 0;
+		this.latestSteerId = 0;
 	}
 
 	async init() {
@@ -1691,19 +1795,53 @@ export class AiModeClient {
 		return parked;
 	}
 
-	preemptActiveSessionForSteering() {
+	/**
+	 * Asks the running chunked request to pause. It does NOT abort the part that is in flight:
+	 * the running request stops at the next part boundary (right after Google acknowledged the
+	 * current part), parks its chat, and ends with a normal reply. Only when the part takes longer
+	 * than STEER_PAUSE_MAX_MS is it cancelled as a last resort. The newest steering request owns
+	 * the parked chat.
+	 */
+	preemptActiveSessionForSteering(requestId = null) {
 		const active = this.activeSession;
 
-		if (!active || active.preempted) {
+		if (!active) {
 			return false;
 		}
 
+		active.pauseOwnerId = requestId;
+
+		if (active.pauseRequested) {
+			console.log(`[${nowIso()}] [STEER] Pause already requested on chatId=${active.chatId}; request #${requestId} takes it over.`);
+			return true;
+		}
+
+		active.pauseRequested = true;
 		active.preempted = true;
 		console.log(
-			`[${nowIso()}] [STEER] Preempting active request on chatId=${active.chatId} at batch ${active.sentCount}/${active.totalCount}.`
+			`[${nowIso()}] [STEER] Pause requested on chatId=${active.chatId} at batch ${active.sentCount}/${active.totalCount} ` +
+			`for request #${requestId}. The part in flight finishes first (up to ${STEER_PAUSE_MAX_MS}ms).`
 		);
-		active.controller.abort(new RequestAbortedError('Preempted by user steering message.'));
+
+		active.pauseTimer = setTimeout(() => {
+			if (this.activeSession === active && !active.controller.signal.aborted) {
+				console.log(
+					`[${nowIso()}] [STEER] Part still in flight after ${STEER_PAUSE_MAX_MS}ms; cancelling it so request #${active.pauseOwnerId} can continue.`
+				);
+				active.controller.abort(new RequestAbortedError('Steering pause window elapsed.'));
+			}
+		}, STEER_PAUSE_MAX_MS);
+
+		if (typeof active.pauseTimer.unref === 'function') {
+			active.pauseTimer.unref();
+		}
+
 		return true;
+	}
+
+	/** The normal, successful reply given to a request that was paused for a newer one. */
+	buildSupersededMessage() {
+		return { botText: SUPERSEDED_REPLY_TEXT, superseded: true };
 	}
 
 	buildSteeredMessage(steeringText, { systemPrompt = '', tools = [], includeTools = false, variant = 0 } = {}) {
@@ -1735,7 +1873,74 @@ export class AiModeClient {
 		return wrapSinglePrompt(parts.join('\n'), variant);
 	}
 
-	async ask(prompt, { systemPrompt = '', signal = null, conversationMessages = null, tools = [] } = {}) {
+	/** Hands a follow-up to the batch it replies to. Returns null when there is none. */
+	joinBatch({ signal, conversationMessages, systemPrompt, tools, onInterim }) {
+		if (!isSteeringEnabled()) {
+			return null;
+		}
+
+		for (const job of this.batchJobs ?? []) {
+			if (!job.canJoin() || job.session.pauseRequested) {
+				continue;
+			}
+
+			// Same rule as pausing: only a strict continuation of that conversation.
+			const running = { ...job.session, messages: job.messages };
+
+			if (!classifySteeringRequest(running, { messages: conversationMessages, systemPrompt, tools }).steer) {
+				continue;
+			}
+
+			const text = stripHermesWrapper(findStrictSteeringDelta(job.messages, conversationMessages), job.shown);
+
+			if (!text) {
+				continue;
+			}
+
+			job.messages = conversationMessages;
+			job.notes.push({ text });
+			console.log(`[${nowIso()}] [STEER] Reply to interim text added to the running batch (${text.length} chars).`);
+
+			return job.subscribe({ signal, onInterim });
+		}
+
+		return null;
+	}
+
+	/**
+	 * onInterim(text): optional, receives text Google writes between parts. Passing it
+	 * lets a reply to that text join the running batch.
+	 */
+	async ask(prompt, options = {}) {
+		const { signal = null, conversationMessages = null, onInterim = null, systemPrompt = '', tools = [] } = options;
+
+		if (signal?.aborted) {
+			throw new RequestAbortedError();
+		}
+
+		const joined = this.joinBatch({ signal, conversationMessages, systemPrompt, tools, onInterim });
+
+		if (joined) {
+			return joined;
+		}
+
+		if (!onInterim) {
+			return this.runAsk(prompt, options);
+		}
+
+		const job = new BatchJob({
+			messages: conversationMessages,
+			handoffMs: STEER_HANDOFF_TTL_MS,
+			abortedError: () => new RequestAbortedError(),
+			supersededReply: () => this.buildSupersededMessage()
+		});
+
+		job.start((jobSignal) => this.runAsk(prompt, { ...options, signal: jobSignal, job }));
+
+		return job.subscribe({ signal, onInterim });
+	}
+
+	async runAsk(prompt, { systemPrompt = '', signal = null, conversationMessages = null, tools = [], job = null } = {}) {
 		// Fail fast: do not queue (or open tabs) while the usage limit is active.
 		this.assertNotLimited();
 
@@ -1743,14 +1948,30 @@ export class AiModeClient {
 			throw new RequestAbortedError();
 		}
 
-		// If a batch request is currently in-flight and this incoming request is a user steering/redirect,
-		// preempt the active batch loop immediately so we don't wait for remaining batches to finish.
-		if (
-			this.activeSession &&
-			this.activeSession.sentCount >= 1 &&
-			findSteeringDelta(this.activeSession.messages, conversationMessages)
-		) {
-			this.preemptActiveSessionForSteering();
+		const requestId = (this.requestSeq += 1);
+		let isSteering = false;
+
+		// Request protocol: only a strict continuation of the running chunked conversation (same
+		// saved system prompt, same tools, same history plus a new user message) may pause it.
+		// Every other request (a sub-agent, a side call, a retry) waits in line and never
+		// interrupts the request that is running.
+		if (isSteeringEnabled() && this.activeSession) {
+			const verdict = classifySteeringRequest(this.activeSession, {
+				messages: conversationMessages,
+				systemPrompt,
+				tools
+			});
+
+			console.log(
+				`[${nowIso()}] [STEER] Request #${requestId} arrived while chatId=${this.activeSession.chatId} runs ` +
+				`(batch ${this.activeSession.sentCount}/${this.activeSession.totalCount}): ` +
+				`${verdict.steer ? 'STEER' : 'QUEUE'} - ${verdict.reason}.`
+			);
+
+			if (verdict.steer) {
+				isSteering = this.preemptActiveSessionForSteering(requestId);
+				this.latestSteerId = requestId;
+			}
 		}
 
 		return this.limiter.run(async () => {
@@ -1758,11 +1979,19 @@ export class AiModeClient {
 				throw new RequestAbortedError();
 			}
 
+			// A newer steering request replaced this one while it waited: this one ends quietly.
+			if (isSteering && this.latestSteerId !== requestId) {
+				console.log(`[${nowIso()}] [STEER] Request #${requestId} was replaced by request #${this.latestSteerId}; ending it.`);
+				return this.buildSupersededMessage();
+			}
+
 			const parked = this.claimSteerableSession();
 
 			if (parked) {
-				const steeringText = parked.sentCount >= 1
-					? findSteeringDelta(parked.messages, conversationMessages)
+				// A chat paused for one steering request is never taken over by another request.
+				const ownsParked = parked.ownerRequestId == null || parked.ownerRequestId === requestId;
+				const steeringText = ownsParked && parked.sentCount >= 1
+					? findStrictSteeringDelta(parked.messages, conversationMessages)
 					: null;
 
 				if (steeringText && this.chats.has(parked.chatId)) {
@@ -1785,7 +2014,7 @@ export class AiModeClient {
 				const generation = this.generation;
 
 				try {
-					return await this.askOnce(prompt, systemPrompt, { signal, conversationMessages, tools });
+					return await this.askOnce(prompt, systemPrompt, { signal, conversationMessages, tools, job });
 				} catch (error) {
 					if (error instanceof RequestAbortedError) {
 						throw error;
@@ -1846,7 +2075,7 @@ export class AiModeClient {
 					throw error;
 				}
 			}
-		});
+		}, { priority: isSteering });
 	}
 
 	planMessageParts(prompt, systemPrompt = '') {
@@ -1886,7 +2115,9 @@ export class AiModeClient {
 			sentCount: parked.sentCount,
 			totalCount: parked.totalCount,
 			controller,
-			preempted: false
+			preempted: false,
+			// A steering reply is a single send, so it is never itself paused for another request.
+			steered: true
 		};
 
 		this.activeSession = sessionRecord;
@@ -1971,7 +2202,7 @@ export class AiModeClient {
 		}
 	}
 
-	async askOnce(prompt, systemPrompt = '', { signal = null, conversationMessages = null, tools = [] } = {}) {
+	async askOnce(prompt, systemPrompt = '', { signal = null, conversationMessages = null, tools = [], job = null } = {}) {
 		// Requests that were already queued when the limit hit end up here.
 		this.assertNotLimited();
 		await this.assertNoPendingCaptcha();
@@ -2010,9 +2241,18 @@ export class AiModeClient {
 				sentCount: 0,
 				totalCount: total,
 				controller,
-				preempted: false
+				preempted: false,
+				pauseRequested: false,
+				pauseOwnerId: null,
+				pauseTimer: null
 			};
 			this.activeSession = sessionRecord;
+
+			if (job) {
+				job.resetNotes();
+				job.session = sessionRecord;
+				(this.batchJobs ??= new Set()).add(job);
+			}
 
 			if (total > 1) {
 				console.log(
@@ -2034,12 +2274,47 @@ export class AiModeClient {
 					return wrapSinglePrompt(plan.parts[0], variant);
 				}
 
-				return wrapPart(plan.parts[batchIndex], batchIndex + 1, total, CHUNK_END_KEYWORD, systemPrompt, variant);
+				const notes = job?.notesForBatch(batchIndex, total) ?? [];
+				const part = notes.length > 0 ? plan.parts[batchIndex] + renderNotes(notes) : plan.parts[batchIndex];
+
+				return wrapPart(part, batchIndex + 1, total, CHUNK_END_KEYWORD, systemPrompt, variant);
+			};
+
+			// Steering protocol: hand this chat, with the parts it already holds, to the steering request
+			// it was paused for. This request's own client gets a normal reply, not a 499.
+			const pauseForSteering = (sentCount) => {
+				clearTimeout(sessionRecord.pauseTimer);
+				console.log(
+					`[${nowIso()}] [STEER] Paused after ${sentCount}/${total} part(s); chatId=${chatId} goes to request #${sessionRecord.pauseOwnerId}.`
+				);
+				this.parkSteerableSession({
+					chatId,
+					messages: conversationMessages,
+					systemPrompt,
+					tools,
+					sentCount,
+					totalCount: total,
+					ownerRequestId: sessionRecord.pauseOwnerId
+				});
+				chatId = null;
+				return this.buildSupersededMessage();
 			};
 
 			while (index < total) {
 				if (controller.signal.aborted) {
 					throw new RequestAbortedError();
+				}
+
+				// A steering request arrived during the wait between parts.
+				if (sessionRecord.pauseRequested) {
+					if (index === 0) {
+						// Nothing was sent yet, so there is nothing to hand over; the tab is simply reused.
+						clearTimeout(sessionRecord.pauseTimer);
+						succeeded = true;
+						return this.buildSupersededMessage();
+					}
+
+					return pauseForSteering(index);
 				}
 
 				const sentAt = Date.now();
@@ -2137,14 +2412,65 @@ export class AiModeClient {
 						(/received/i.test(ack) ? '' : ' (not a RECEIVED acknowledgement)')
 					);
 
+// Pause at the part boundary: the acknowledgement above arrived, so nothing is cut off.
+					if (sessionRecord.pauseRequested) {
+						return pauseForSteering(index + 1);
+					}
+
+					const interim = job ? extractInterimText(ack) : '';
+
+					if (interim) {
+						job.emit(index, `${interim}\n\n_(Still working: ${index + 1}/${total} parts sent.)_\n\n`);
+					}
+
 					const wait = CHUNK_INTERVAL_MS - (Date.now() - sentAt);
 
 					if (wait > 0) {
 						await abortableSleep(wait, controller.signal);
 					}
+				} else if (sessionRecord.pauseRequested) {
+					// The final part finished while a steering request waited: the chat already holds every
+					// part and the answer, so the steering text continues in this same chat.
+					return pauseForSteering(index + 1);
 				}
 
 				index += 1;
+			}
+
+			// A reply that arrived after the final part was sent gets its own message.
+			for (let late = job?.takeLateNotes() ?? []; late.length > 0; late = job.takeLateNotes()) {
+				const followUp = [
+					'The user added the following before receiving your reply. Give your complete reply again, taking it into account.',
+					renderNotes(late),
+					...(systemPrompt ? ['', 'SYSTEM INSTRUCTIONS (still apply):', systemPrompt] : []),
+					...(tools.length > 0 ? ['', 'The FUNCTION CALLING rules given earlier still apply.'] : [])
+				].join('\n');
+
+				const used = new Set([0]);
+				let variant = 0;
+
+				for (let retry = 0; ; retry++) {
+					try {
+						({ lastMessage } = await this.sendMessage(chatId, wrapSinglePrompt(followUp, variant), {
+							firstOfApiChat: false,
+							signal: controller.signal
+						}));
+						break;
+					} catch (error) {
+						if (!(error instanceof GenerationFailedError) || retry >= GENERATION_ERROR_FINAL_RETRIES) {
+							throw error;
+						}
+
+						variant = pickRandomFramingVariant(SINGLE_FRAMING_COUNT, used);
+						used.add(variant);
+					}
+				}
+
+				this.throwIfNotice(lastMessage?.botText);
+			}
+
+			if (job) {
+				job.closed = true;
 			}
 
 			succeeded = true;
@@ -2159,9 +2485,16 @@ export class AiModeClient {
 						systemPrompt,
 						tools,
 						sentCount: sessionRecord.sentCount,
-						totalCount: sessionRecord.totalCount
+						totalCount: sessionRecord.totalCount,
+						ownerRequestId: sessionRecord.pauseOwnerId
 					});
 					chatId = null;
+
+					// The pause window ran out and the part in flight was cancelled. When steering caused
+					// it (not the client going away), this request's client still gets a normal reply.
+					if (sessionRecord.pauseRequested && !signal?.aborted) {
+						return this.buildSupersededMessage();
+					}
 				}
 			}
 
@@ -2183,9 +2516,15 @@ export class AiModeClient {
 				signal.removeEventListener('abort', onExternalAbort);
 			}
 
+			if (sessionRecord) {
+				clearTimeout(sessionRecord.pauseTimer);
+			}
+
 			if (this.activeSession?.controller === controller) {
 				this.activeSession = null;
 			}
+
+			this.batchJobs?.delete(job);
 
 			if (chatId) {
 				// Only a tab that just gave a normal answer is kept for the next chat.

@@ -114,6 +114,10 @@ export const ENV_DEFINITIONS = [
     description: 'Marker appended to the final chunk so Google knows all parts arrived and should now generate the API response.' },
   { key: 'STEER_HANDOFF_TTL_MS', group: 'Long prompts', type: 'int', default: '15000',
     description: 'Milliseconds an interrupted mid-batch API chat tab stays open so an incoming user steering message can inject into it without restarting.' },
+  { key: 'STEER_ENABLED', group: 'Long prompts', type: 'bool', default: 'true',
+    description: 'Let a request that continues the same conversation with a new user message pause a running chunked request and continue in its chat. Unrelated requests (sub-agents, side calls, retries) never interrupt; they wait in line. false = nothing is ever paused.' },
+  { key: 'STEER_PAUSE_MAX_MS', group: 'Long prompts', type: 'int', default: '25000',
+    description: 'How long a running chunked request may take to finish the part in flight before a steering request cancels it. Normally the pause happens right after that part is acknowledged, without cancelling anything.' },
 
   { key: 'MAX_TOOL_RESULT_CHARS', group: 'Tools and streaming', type: 'int', min: 1, default: '12000',
     description: 'Truncates individual tool/function results in API history above this character count before sending to Google.' },
@@ -125,6 +129,9 @@ export const ENV_DEFINITIONS = [
     description: 'Number of words emitted per SSE chunk when stream=true.' },
   { key: 'STREAM_MAX_DURATION_MS', group: 'Tools and streaming', type: 'int', default: '8000',
     description: 'Maximum total duration in milliseconds for the simulated SSE stream when stream=true (speeds up chunk delay for long replies).' },
+
+  { key: 'STREAM_HEARTBEAT_MS', group: 'Tools and streaming', type: 'int', default: '20000',
+    description: 'How often an empty SSE chunk is sent while Google is still working on a stream=true request (0 = off). Keep it well below the client\'s stale-stream timeout.' },
 
   { key: 'TOO_LONG_PATTERN', group: 'Google notices', type: 'regex', default: 'message is too long|try shortening it',
     description: 'Regex matching Google\'s over-length rejection notice. Causes the API to immediately return HTTP 400 context_length_exceeded.' },
