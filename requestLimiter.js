@@ -22,8 +22,10 @@ export class RequestLimiter {
     this.nextStartAt = 0;
   }
 
-  async run(task) {
-    await this.acquireSlot();
+  // priority: true puts the task at the front of the waiting line (used for a steering
+  // request, which must run right after the request it pauses and before unrelated ones).
+  async run(task, { priority = false } = {}) {
+    await this.acquireSlot(priority);
 
     try {
       await this.waitForStartTime();
@@ -33,7 +35,7 @@ export class RequestLimiter {
     }
   }
 
-  acquireSlot() {
+  acquireSlot(priority = false) {
     if (this.activeCount < this.maxConcurrent) {
       this.activeCount += 1;
       return Promise.resolve();
@@ -43,7 +45,13 @@ export class RequestLimiter {
       return Promise.reject(new QueueFullError(this.maxQueueLength));
     }
 
-    return new Promise((resolve) => this.waiters.push(resolve));
+    return new Promise((resolve) => {
+      if (priority) {
+        this.waiters.unshift(resolve);
+      } else {
+        this.waiters.push(resolve);
+      }
+    });
   }
 
   releaseSlot() {

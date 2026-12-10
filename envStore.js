@@ -148,8 +148,12 @@ export const ENV_DEFINITIONS = [
     description: 'Maximum times an API request will resend the interrupted part in the same chat after a CAPTCHA is solved.' },
   { key: 'GENERATION_ERROR_PATTERN', group: 'Google notices', type: 'regex', default: "something went wrong.{0,80}(?:ai response wasn'?t generated|wasn'?t generated)",
     description: 'Regex matching Google\'s failed-generation error. Triggers resending the failed batch with a random prompt framing.' },
-  { key: 'GENERATION_ERROR_RETRIES', group: 'Google notices', type: 'int', default: '4',
-    description: 'How many times the API resends a failed batch in the same chat with different random prompt framings before returning HTTP 502.' }
+  { key: 'NO_RESPONSE_PATTERN', group: 'Google notices', type: 'regex', default: 'no response available for this search(?:.{0,40}try asking something else)?',
+    description: 'Regex matching Google\'s "no response available for this search" notice. Handled exactly like a failed generation: the batch is resent with a different prompt framing.' },
+  { key: 'GENERATION_ERROR_RETRIES', group: 'Google notices', type: 'int', default: '5',
+    description: 'How many times a failed batch that is NOT the last one is resent in the same chat with different prompt framings. If all fail, sending continues with the next batch.' },
+  { key: 'GENERATION_ERROR_FINAL_RETRIES', group: 'Google notices', type: 'int', default: '10',
+    description: 'How many times the last batch (or an unchunked prompt) is resent with different prompt framings before the API returns HTTP 502.' }
 ];
 
 const DEFINITIONS_BY_KEY = new Map(ENV_DEFINITIONS.map((definition) => [definition.key, definition]));

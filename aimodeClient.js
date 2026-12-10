@@ -123,8 +123,17 @@ const nidResetEveryChats = () => {
 // Matches Google's "Something went wrong and an AI response wasn't generated." failure notice.
 const GENERATION_ERROR_PATTERN =
 	process.env.GENERATION_ERROR_PATTERN || "something went wrong.{0,80}(?:ai response wasn'?t generated|wasn'?t generated)";
-// How many times a failed batch is resent in the same chat with a different random framing.
-const GENERATION_ERROR_RETRIES = readMsEnv('GENERATION_ERROR_RETRIES', 4);
+// Matches Google's "It looks like there's no response available for this search. Try asking something else." notice.
+const NO_RESPONSE_PATTERN =
+	process.env.NO_RESPONSE_PATTERN || 'no response available for this search(?:.{0,40}try asking something else)?';
+// Both notices mean Google produced no answer, so they share one detection and retry path.
+const FAILED_GENERATION_PATTERN = `${GENERATION_ERROR_PATTERN}|${NO_RESPONSE_PATTERN}`;
+// How many times a failed NON-final batch is resent in the same chat with a different random framing.
+// When they are used up, sending simply continues with the next batch.
+const GENERATION_ERROR_RETRIES = readMsEnv('GENERATION_ERROR_RETRIES', 5);
+// The final batch (or an unchunked prompt, or a steering message) carries the real question, so it is
+// resent with different framings this many times before the failure is reported to the caller.
+const GENERATION_ERROR_FINAL_RETRIES = readMsEnv('GENERATION_ERROR_FINAL_RETRIES', 10);
 // How long an interrupted mid-batch chat tab is kept open waiting for a steering request.
 const STEER_HANDOFF_TTL_MS = readMsEnv('STEER_HANDOFF_TTL_MS', 15000);
 
@@ -176,9 +185,9 @@ export class RequestAbortedError extends Error {
 let generationErrorRegex = null;
 
 try {
-	generationErrorRegex = new RegExp(GENERATION_ERROR_PATTERN, 'i');
+	generationErrorRegex = new RegExp(FAILED_GENERATION_PATTERN, 'i');
 } catch {
-	generationErrorRegex = /something went wrong.{0,80}ai response wasn'?t generated/i;
+	generationErrorRegex = /something went wrong.{0,80}ai response wasn'?t generated|no response available for this search/i;
 }
 
 export function isGenerationErrorText(text) {
@@ -1480,7 +1489,7 @@ export class AiModeClient {
 					minPrefixLength: MIN_TRUNCATED_PREFIX_LENGTH,
 					rejectionPattern: TOO_LONG_PATTERN,
 					sessionNoticePattern: SESSION_NOTICE_PATTERN,
-					generationErrorPattern: GENERATION_ERROR_PATTERN
+					generationErrorPattern: FAILED_GENERATION_PATTERN
 				});
 
 				if (snapshot.rejected) {
@@ -1909,12 +1918,13 @@ export class AiModeClient {
 					succeeded = true;
 					return lastMessage;
 				} catch (error) {
-					if (error instanceof GenerationFailedError && retry < GENERATION_ERROR_RETRIES) {
+					if (error instanceof GenerationFailedError && retry < GENERATION_ERROR_FINAL_RETRIES) {
 						variant = pickRandomFramingVariant(SINGLE_FRAMING_COUNT, usedVariants);
 						usedVariants.add(variant);
 						console.log(
-							`[${nowIso()}] [RETRY] [GEN_ERROR] Steered message failed on chatId=${chatId}, ` +
-							`retrying with random framing variant=${variant} (attempt ${retry + 1}/${GENERATION_ERROR_RETRIES}).`
+							`[${nowIso()}] [RETRY] [GEN_ERROR] Steered message failed on chatId=${chatId} ` +
+							`(${JSON.stringify(error.notice.slice(0, 80))}), ` +
+							`retrying with random framing variant=${variant} (attempt ${retry + 1}/${GENERATION_ERROR_FINAL_RETRIES}).`
 						);
 						continue;
 					}
@@ -2041,25 +2051,59 @@ export class AiModeClient {
 						signal: controller.signal
 					}));
 				} catch (error) {
-					if (error instanceof GenerationFailedError && generationRetries[index] < GENERATION_ERROR_RETRIES) {
-						generationRetries[index] += 1;
+					if (error instanceof GenerationFailedError) {
+						const isFinalBatch = index === total - 1;
+						const retryLimit = isFinalBatch ? GENERATION_ERROR_FINAL_RETRIES : GENERATION_ERROR_RETRIES;
 
-						const variantCount = !plan.isChunked
-							? SINGLE_FRAMING_COUNT
-							: index < total - 1
-								? INTERMEDIATE_FRAMING_COUNT
-								: FINAL_FRAMING_COUNT;
+						if (generationRetries[index] < retryLimit) {
+							generationRetries[index] += 1;
 
-						const nextVariant = pickRandomFramingVariant(variantCount, usedVariants[index]);
-						usedVariants[index].add(nextVariant);
-						currentVariants[index] = nextVariant;
+							const variantCount = !plan.isChunked
+								? SINGLE_FRAMING_COUNT
+								: isFinalBatch
+									? FINAL_FRAMING_COUNT
+									: INTERMEDIATE_FRAMING_COUNT;
 
-						console.log(
-							`[${nowIso()}] [RETRY] [GEN_ERROR] Batch ${index + 1}/${total} failed ("Something went wrong..."), ` +
-							`resending same batch with random framing variant=${nextVariant} ` +
-							`(attempt ${generationRetries[index]}/${GENERATION_ERROR_RETRIES}).`
+							const nextVariant = pickRandomFramingVariant(variantCount, usedVariants[index]);
+							usedVariants[index].add(nextVariant);
+							currentVariants[index] = nextVariant;
+
+							console.log(
+								`[${nowIso()}] [RETRY] [GEN_ERROR] Batch ${index + 1}/${total} failed ` +
+								`(${JSON.stringify(error.notice.slice(0, 80))}), ` +
+								`resending same batch with random framing variant=${nextVariant} ` +
+								`(attempt ${generationRetries[index]}/${retryLimit}).`
+							);
+
+							continue;
+						}
+
+						// The final batch carries the real question: nothing to continue with, report the failure.
+						if (isFinalBatch) {
+							console.error(
+								`[${nowIso()}] [RETRY] [GEN_ERROR] Final batch ${index + 1}/${total} still failed after ` +
+								`${retryLimit} different framings. Giving up.`
+							);
+							throw error;
+						}
+
+						// An earlier batch only has to be delivered, and its acknowledgement is not the answer,
+						// so keep sending the remaining batches in this same chat.
+						console.error(
+							`[${nowIso()}] [RETRY] [GEN_ERROR] Batch ${index + 1}/${total} still failed after ` +
+							`${retryLimit} different framings. Continuing with batch ${index + 2}/${total}.`
 						);
 
+						captchaResends = 0;
+						sessionRecord.sentCount = index + 1;
+
+						const skipWait = CHUNK_INTERVAL_MS - (Date.now() - sentAt);
+
+						if (skipWait > 0) {
+							await abortableSleep(skipWait, controller.signal);
+						}
+
+						index += 1;
 						continue;
 					}
 

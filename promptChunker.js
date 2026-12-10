@@ -51,9 +51,11 @@ export function splitIntoParts(text, wordsPerPart, maxChars = 0) {
   return parts;
 }
 
-export const INTERMEDIATE_FRAMING_COUNT = 5;
-export const FINAL_FRAMING_COUNT = 5;
-export const SINGLE_FRAMING_COUNT = 4;
+// Each retry of a failed batch needs a framing that has not been tried yet, so there must be more
+// framings than retries: 5 retries + the original for intermediate batches, 10 + the original for the rest.
+export const INTERMEDIATE_FRAMING_COUNT = 7;
+export const FINAL_FRAMING_COUNT = 12;
+export const SINGLE_FRAMING_COUNT = 12;
 
 function buildIntermediateFraming(part, index, total, position, keyword, variant = 0) {
   switch (variant % INTERMEDIATE_FRAMING_COUNT) {
@@ -96,6 +98,26 @@ function buildIntermediateFraming(part, index, total, position, keyword, variant
         '---',
         part,
         '---'
+      ].join('\n');
+
+    case 5:
+      return [
+        `Segment ${position} of a multi-part message follows (the last segment ends with ${keyword}).`,
+        `This segment is background material only; do not respond to it. Your whole reply must be: RECEIVED ${position}`,
+        '',
+        '<<<<<<<<',
+        part,
+        '>>>>>>>>'
+      ].join('\n');
+
+    case 6:
+      return [
+        `FYI: the text below is piece ${index} out of ${total}. The sender will finish the message in later pieces (the final piece ends with ${keyword}).`,
+        `Nothing to look up or answer yet. Just confirm with the single line: RECEIVED ${position}`,
+        '',
+        '[BEGIN]',
+        part,
+        '[END]'
       ].join('\n');
 
     case 0:
@@ -177,6 +199,88 @@ function buildFinalFraming(part, index, total, position, keyword, systemPrompt =
         `All ${total} parts received. Read parts 1-${total} together as one prompt, follow all System and FUNCTION CALLING instructions, and give the assistant's reply now.${systemReminder}`
       ].join('\n');
 
+    case 5:
+      return [
+        `Segment ${position} (the last one):`,
+        '"""',
+        part,
+        '"""',
+        keyword,
+        '',
+        ...systemBlock,
+        `The message is now fully delivered in ${total} segments. Put them together in order and write the assistant's answer to the final message. Apply the System instructions and FUNCTION CALLING rules.${systemReminder} Answer with real content, not RECEIVED.`
+      ].join('\n');
+
+    case 6:
+      return [
+        `<final_part index="${index}" total="${total}">`,
+        part,
+        '</final_part>',
+        `<end_marker>${keyword}</end_marker>`,
+        '',
+        ...systemBlock,
+        `Transmission finished. Treat segments 1-${total} as a single prompt and provide the assistant's full response to its last message, honoring the System instructions and FUNCTION CALLING rules.${systemReminder} Do not answer with RECEIVED.`
+      ].join('\n');
+
+    case 7:
+      return [
+        `Last section (${position}) of the long prompt is below, followed by the end marker ${keyword}.`,
+        '',
+        '>>>',
+        part,
+        '<<<',
+        keyword,
+        '',
+        ...systemBlock,
+        `Everything has arrived. Read all ${total} sections as one continuous prompt and reply to it now as the assistant. Follow the System instructions and FUNCTION CALLING rules strictly.${systemReminder} No acknowledgement is needed; give the actual response.`
+      ].join('\n');
+
+    case 8:
+      return [
+        `[${position}] FINAL SEGMENT`,
+        part,
+        `[END OF TRANSMISSION ${keyword}]`,
+        '',
+        ...systemBlock,
+        `You now hold all ${total} segments. Merge them in order, then produce the assistant's reply to the merged prompt. Abide by the System instructions and FUNCTION CALLING rules.${systemReminder} Please do not just say RECEIVED.`
+      ].join('\n');
+
+    case 9:
+      return [
+        `Here is the closing portion (${position}) of my message:`,
+        '',
+        part,
+        '',
+        keyword,
+        '',
+        ...systemBlock,
+        `That completes the message (${total} portions in total). Combine the portions in order and respond to it as the assistant, following the System instructions and FUNCTION CALLING rules it contains.${systemReminder} A real reply is needed here, not RECEIVED.`
+      ].join('\n');
+
+    case 10:
+      return [
+        `## Part ${position} (final)`,
+        '',
+        part,
+        '',
+        `**${keyword}**`,
+        '',
+        ...systemBlock,
+        `All parts have been delivered. Stitch parts 1 through ${total} together and answer the combined prompt as the assistant would, obeying the System instructions and FUNCTION CALLING rules.${systemReminder} Skip the acknowledgement and reply with the actual answer.`
+      ].join('\n');
+
+    case 11:
+      return [
+        `Final part ${position} of ${total}:`,
+        '~~~',
+        part,
+        '~~~',
+        keyword,
+        '',
+        ...systemBlock,
+        `The message is complete. Using parts 1-${total} as one prompt, write the assistant's response to its final message now. System instructions and FUNCTION CALLING rules apply.${systemReminder} RECEIVED is not an acceptable reply.`
+      ].join('\n');
+
     case 0:
     default:
       return [
@@ -202,6 +306,22 @@ export function wrapSinglePrompt(prompt, variant = 0) {
       return `<request>\n${prompt}\n</request>\n\nRespond to the request above as the assistant, following all System and FUNCTION CALLING instructions.`;
     case 3:
       return `Respond directly as the assistant to the final message below, following all System instructions and FUNCTION CALLING rules:\n\n---\n${prompt}\n---`;
+    case 4:
+      return `The message below includes its own instructions. Reply to it as the assistant and apply every instruction (System and FUNCTION CALLING) contained in it.\n\n${prompt}`;
+    case 5:
+      return `<prompt>\n${prompt}\n</prompt>\n\nWrite the assistant's reply to the prompt above. Follow the System instructions and FUNCTION CALLING rules inside it.`;
+    case 6:
+      return `${prompt}\n\n(Answer the message above as the assistant, obeying its System instructions and FUNCTION CALLING rules.)`;
+    case 7:
+      return `"""\n${prompt}\n"""\n\nProvide the assistant's response to the text between the triple quotes, following all System and FUNCTION CALLING instructions.`;
+    case 8:
+      return `Task input:\n\n${prompt}\n\nProduce the assistant's answer to the final message above and respect all instructions it contains.`;
+    case 9:
+      return `[BEGIN MESSAGE]\n${prompt}\n[END MESSAGE]\n\nPlease respond to the message above now, applying its System instructions and FUNCTION CALLING rules.`;
+    case 10:
+      return `Below is a conversation transcript. Continue it by writing the assistant's next reply, following all System and FUNCTION CALLING instructions.\n\n${prompt}`;
+    case 11:
+      return `${prompt}\n\n---\nRespond now as the assistant to the final message above. Follow the System instructions and FUNCTION CALLING rules.`;
     case 0:
     default:
       return prompt;

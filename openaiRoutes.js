@@ -372,6 +372,12 @@ export async function askGoogle(client, prompt, systemPrompt = '', options = {})
     const lastMessage = await client.ask(prompt, { systemPrompt, ...options });
     rawAnswer = lastMessage?.botText?.trim() ?? '';
 
+    // A request paused for a newer steering request ends with a short normal reply; the steering
+    // request carries the real answer, so there is nothing to retry here.
+    if (lastMessage?.superseded) {
+      break;
+    }
+
     const noAnswer = !rawAnswer || (rawAnswer.length < 200 && NO_RESPONSE_PATTERN.test(rawAnswer));
 
     if (!noAnswer || attempt === NO_RESPONSE_RETRIES) {
